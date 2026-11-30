@@ -22,28 +22,36 @@ pub fn code_assist_base_url() -> String {
     }
 }
 
-/// antigravity native CLI version (matches `agy changelog`'s topmost entry).
-/// override via `NITPICKER_ANTIGRAVITY_CLI_VERSION`.
-pub const ANTIGRAVITY_CLI_VERSION: &str = "1.0.1";
+/// antigravity native CLI version and its build changelist, as `agy` 1.5.20 sends them.
+/// override via `NITPICKER_ANTIGRAVITY_CLI_VERSION` / `NITPICKER_ANTIGRAVITY_CLI_CL`.
+pub const ANTIGRAVITY_CLI_VERSION: &str = "1.5.20";
+pub const ANTIGRAVITY_CLI_CL: &str = "1031873201";
 
-/// build an antigravity-cli User-Agent. the CloudCode backend cross-checks
-/// the UA prefix against the OAuth client_id, so this must stay paired with
-/// the AG2 client id above.
-pub fn build_gemini_user_agent(model: &str) -> String {
-    let version = std::env::var("NITPICKER_ANTIGRAVITY_CLI_VERSION")
-        .ok()
-        .and_then(|v| {
-            let trimmed = v.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        })
-        .unwrap_or_else(|| ANTIGRAVITY_CLI_VERSION.to_string());
-    let platform = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    format!("antigravity-cli/{version}/{model} ({platform}; {arch})")
+/// build the `agy` User-Agent. the CloudCode backend cross-checks it against the OAuth
+/// client_id and gates the model catalog on it: the older `antigravity-cli/...` form got 18
+/// models and a 404 for newer ones (e.g. gemini-4-neon-medium), this form gets the full catalog.
+pub fn build_gemini_user_agent() -> String {
+    let version = env_or("NITPICKER_ANTIGRAVITY_CLI_VERSION", ANTIGRAVITY_CLI_VERSION);
+    let cl = env_or("NITPICKER_ANTIGRAVITY_CLI_CL", ANTIGRAVITY_CLI_CL);
+    let os_type = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    };
+    format!(
+        "antigravity/cli/{version} (aidev_client; os_type={os_type}; arch={arch}; cl={cl}; auth_method=consumer)"
+    )
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    match std::env::var(key) {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => default.to_string(),
+    }
 }
 
 /// antigravity platform enum. must be one of {DARWIN,LINUX,WINDOWS}_{AMD64,ARM64}.

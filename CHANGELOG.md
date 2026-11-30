@@ -27,6 +27,8 @@ Notable user-visible changes are recorded here. The format follows
 - Retryable transport failures (e.g. a reset connection) now get 10 attempts with 5–60s backoff
   instead of failing within seconds, without marking the fallback route unavailable.
 - A final answer that mentions a `<think>` tag mid-sentence is no longer truncated at the tag.
+- `auth = "agy-keyring"`: the proxy sends the `agy` 1.5.20 User-Agent; the old one got a reduced
+  model catalog (18 vs 41 models) and 404s for newer models such as `gemini-4-neon-medium`.
 
 ## [0.11.1] - 2026-11-25
 

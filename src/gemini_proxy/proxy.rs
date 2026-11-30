@@ -130,7 +130,7 @@ async fn init_project(state: &ProxyState, token: &TokenData) -> Result<()> {
         // chat path and fetchAvailableModels already set.
         .header(
             header::USER_AGENT,
-            super::build_gemini_user_agent("loadCodeAssist"),
+            super::build_gemini_user_agent(),
         )
         .header(
             header::HeaderName::from_static("x-goog-api-client"),
@@ -205,7 +205,7 @@ async fn fetch_available_models(
         .header(header::ACCEPT, "application/json")
         .header(
             header::USER_AGENT,
-            super::build_gemini_user_agent("fetchAvailableModels"),
+            super::build_gemini_user_agent(),
         )
         .header(
             header::HeaderName::from_static("x-goog-api-client"),
@@ -425,8 +425,7 @@ async fn handle_request(
     if let Ok(v) = HeaderValue::from_str(&client_metadata) {
         request_headers.insert(header::HeaderName::from_static("client-metadata"), v);
     }
-    // set User-Agent with model to match gemini-cli format
-    let user_agent = super::build_gemini_user_agent(&model);
+    let user_agent = super::build_gemini_user_agent();
     request_headers.insert(
         header::USER_AGENT,
         HeaderValue::from_str(&user_agent)
