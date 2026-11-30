@@ -529,7 +529,10 @@ async fn run_debate_inner(
 
     // proxy handle stays bound for the function so its local server outlives the debate;
     // only its base URL is threaded into the client builders.
-    let gemini_proxy = crate::proxy::GeminiProxy::maybe_start(config).await;
+    let gemini_proxy = match alloy || fallback {
+        true => crate::proxy::GeminiProxy::maybe_start(config).await,
+        false => crate::proxy::GeminiProxy::start_for(&config.reviewer[..2], Some(agg_cfg)).await,
+    };
     let proxy_url = gemini_proxy.url();
 
     let reviewer_pool = (alloy || fallback)

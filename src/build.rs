@@ -75,9 +75,9 @@ pub(crate) async fn run_build(config: &Config, args: BuildArgs<'_>) -> Result<St
         std::fs::create_dir_all(dir)
             .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
     }
-    let gemini_proxy = crate::proxy::GeminiProxy::maybe_start(config).await;
-    let context = crate::context::build_context(args.repo).await;
     let coder = select_reviewer(config, args.coder)?;
+    let gemini_proxy = crate::proxy::GeminiProxy::start_for([coder], None).await;
+    let context = crate::context::build_context(args.repo).await;
     eprintln!("coder: {} ({})", coder.name, coder.model);
     let bash_log = args
         .trajectory_dir

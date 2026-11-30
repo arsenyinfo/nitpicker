@@ -29,6 +29,9 @@ Notable user-visible changes are recorded here. The format follows
 - A final answer that mentions a `<think>` tag mid-sentence is no longer truncated at the tag.
 - `auth = "agy-keyring"`: the proxy sends the `agy` 1.5.20 User-Agent; the old one got a reduced
   model catalog (18 vs 41 models) and 404s for newer models such as `gemini-4-neon-medium`.
+- The Gemini proxy (and its keyring read) starts only when a model the run uses needs it:
+  `build` checks just the coder, debate just actor/critic/aggregator unless Alloy or fallback
+  pools all reviewers. Previously any `agy-keyring` entry in the config triggered it.
 
 ## [0.11.1] - 2026-11-25
 
