@@ -277,7 +277,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
                     repo: &repo,
                     task: &task,
                     coder: coder.as_deref(),
-                    max_turns,
+                    max_turns: max_turns.or(args.max_turns).unwrap_or(build::DEFAULT_MAX_TURNS),
                     trajectory_dir: trajectory_dir.as_deref(),
                 },
             )

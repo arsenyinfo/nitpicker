@@ -338,10 +338,10 @@ Let a configured reviewer model implement a task end to end with a `bash` tool p
 
 ```bash
 nitpicker --repo /tmp/scratch-checkout build "add a --base flag to the diff command"
-nitpicker build --coder grok --trajectory-dir out/ "fix the flaky retry test"
+nitpicker build --coder grok --trajectory-dir /tmp/build-log "fix the flaky retry test"
 ```
 
-`--coder` picks a `[[reviewer]]` by name (default: the first). `--trajectory-dir` writes `bash.jsonl` (every command and its output) and `usage.json`. The final report goes to stdout.
+`--coder` picks a `[[reviewer]]` by name (default: the first). `--trajectory-dir` writes `bash.jsonl` (every command and its output) and `usage.json`; keep it outside the checkout, since the coder commits with `git add -A`. The final report goes to stdout.
 
 ### Self-Reflection (`nitpicker reflect`)
 Analyze past review sessions to diagnose recurring false positives, agent friction, and tool loops:

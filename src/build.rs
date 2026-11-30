@@ -9,16 +9,17 @@ use rig_core::completion::ToolDefinition;
 use rig_core::message::ToolName;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const CODER_SYSTEM_PROMPT: &str = include_str!("../prompts/build/coder.md");
+pub(crate) const DEFAULT_MAX_TURNS: usize = 200;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_STREAM_BYTES: usize = 20_000;
@@ -74,13 +75,14 @@ pub(crate) async fn run_build(config: &Config, args: BuildArgs<'_>) -> Result<St
         std::fs::create_dir_all(dir)
             .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
     }
+    let gemini_proxy = crate::proxy::GeminiProxy::maybe_start(config).await;
     let context = crate::context::build_context(args.repo).await;
     let coder = select_reviewer(config, args.coder)?;
     eprintln!("coder: {} ({})", coder.name, coder.model);
     let bash_log = args
         .trajectory_dir
         .map(|dir| Arc::new(dir.join("bash.jsonl")));
-    let result = agent(coder, &context, args.max_turns)?
+    let result = agent(config, coder, gemini_proxy.url().as_deref(), &context, args.max_turns)?
         .run(args.task, &coder_tools(bash_log), args.repo)
         .await?;
     let usage = Usage::new(&coder.model, &result);
@@ -93,16 +95,27 @@ pub(crate) async fn run_build(config: &Config, args: BuildArgs<'_>) -> Result<St
         usage.output_tokens
     );
     if let Some(dir) = args.trajectory_dir {
-        std::fs::write(dir.join("usage.json"), serde_json::to_vec_pretty(&usage)?)?;
+        let written = serde_json::to_vec_pretty(&usage)
+            .map_err(eyre::Report::from)
+            .and_then(|json| Ok(std::fs::write(dir.join("usage.json"), json)?));
+        if let Err(err) = written {
+            tracing::warn!(error = %err, "failed to write usage.json");
+        }
     }
     Ok(result.text)
 }
 
-fn agent(reviewer: &ReviewerConfig, context: &str, max_turns: usize) -> Result<AgentBuilder> {
-    let client = build_reviewer_client(reviewer, None)?;
+fn agent(
+    config: &Config,
+    reviewer: &ReviewerConfig,
+    proxy_url: Option<&str>,
+    context: &str,
+    max_turns: usize,
+) -> Result<AgentBuilder> {
+    let client = build_reviewer_client(reviewer, proxy_url)?;
     let mut builder = AgentBuilder::new("coder", &reviewer.model, CODER_SYSTEM_PROMPT, client)
         .max_turns(max_turns);
-    if let Some(threshold) = reviewer.compact_threshold {
+    if let Some(threshold) = config.reviewer_compact_threshold(reviewer) {
         builder = builder.compact_threshold(threshold);
     }
     if let Some(max_tokens) = reviewer.max_tokens.and_then(NonZeroU64::new) {
@@ -239,19 +252,27 @@ async fn run_bash(command: &str, work_dir: &Path, timeout: Duration) -> Result<S
     }
     #[cfg(unix)]
     cmd.process_group(0);
-    let child = cmd.spawn().wrap_err("failed to spawn bash")?;
+    let mut child = cmd.spawn().wrap_err("failed to spawn bash")?;
     let pid = child.id();
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    // drain both pipes while the command runs, keeping only the clipped head and tail, so a
+    // runaway command can't exhaust memory before the timeout fires
+    let finished = async {
+        let (stdout, stderr, status) = tokio::join!(drain(stdout), drain(stderr), child.wait());
+        Ok::<_, std::io::Error>((stdout?, stderr?, status?))
+    };
+    match tokio::time::timeout(timeout, finished).await {
         Ok(output) => {
-            let output = output.wrap_err("failed to wait for bash")?;
-            let code = match output.status.code() {
+            let (stdout, stderr, status) = output.wrap_err("failed to wait for bash")?;
+            let code = match status.code() {
                 Some(code) => code.to_string(),
                 None => "killed by signal".to_string(),
             };
             Ok(format!(
                 "exit code: {code}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                clip(&output.stdout),
-                clip(&output.stderr)
+                stdout.render(),
+                stderr.render()
             ))
         }
         Err(_) => {
@@ -276,19 +297,56 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-fn clip(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    if text.len() <= MAX_STREAM_BYTES {
-        return text.into_owned();
+async fn drain(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Clipped> {
+    let mut clipped = Clipped::default();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await? {
+            0 => return Ok(clipped),
+            n => clipped.push(&buf[..n]),
+        }
     }
-    let head_end = text.floor_char_boundary(HEAD_STREAM_BYTES);
-    let tail_start = text.ceil_char_boundary(text.len() - (MAX_STREAM_BYTES - HEAD_STREAM_BYTES));
-    format!(
-        "{}\n... {} bytes omitted ...\n{}",
-        &text[..head_end],
-        tail_start - head_end,
-        &text[tail_start..]
-    )
+}
+
+/// A stream's first and last bytes, plus how many there were. Each side keeps a few bytes of
+/// slack so a char straddling the cut is still whole when rendering trims to a boundary.
+#[derive(Default)]
+struct Clipped {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+}
+
+const TAIL_STREAM_BYTES: usize = MAX_STREAM_BYTES - HEAD_STREAM_BYTES;
+const UTF8_SLACK: usize = 3;
+
+impl Clipped {
+    fn push(&mut self, mut bytes: &[u8]) {
+        self.total += bytes.len();
+        let room = (HEAD_STREAM_BYTES + UTF8_SLACK).saturating_sub(self.head.len());
+        let (head, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head.extend_from_slice(head);
+        bytes = rest;
+        self.tail.extend(bytes);
+        let excess = self.tail.len().saturating_sub(TAIL_STREAM_BYTES + UTF8_SLACK);
+        self.tail.drain(..excess);
+    }
+
+    fn render(&self) -> String {
+        if self.total <= MAX_STREAM_BYTES {
+            let mut bytes = self.head.clone();
+            bytes.extend(&self.tail);
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        let head = String::from_utf8_lossy(&self.head);
+        let head = &head[..head.floor_char_boundary(HEAD_STREAM_BYTES)];
+        let tail = String::from_utf8_lossy(&self.tail.iter().copied().collect::<Vec<u8>>()).into_owned();
+        let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(TAIL_STREAM_BYTES))..];
+        format!(
+            "{head}\n... {} bytes omitted ...\n{tail}",
+            self.total - head.len() - tail.len()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +397,14 @@ mod tests {
         );
     }
 
+    fn clip(bytes: &[u8]) -> String {
+        let mut clipped = Clipped::default();
+        for chunk in bytes.chunks(7) {
+            clipped.push(chunk);
+        }
+        clipped.render()
+    }
+
     #[test]
     fn clip_keeps_head_and_tail_on_char_boundaries() {
         let head = format!("{}é", "a".repeat(HEAD_STREAM_BYTES - 1));
@@ -355,6 +421,16 @@ mod tests {
                 "c".repeat(tail_len - 1)
             )
         );
+    }
+
+    #[tokio::test]
+    async fn bash_clips_large_output_while_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_bash("yes | head -c 5000000", dir.path(), DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(out.len() < MAX_STREAM_BYTES + 200);
+        assert!(out.contains(&format!("... {} bytes omitted ...", 5_000_000 - MAX_STREAM_BYTES)));
     }
 
     #[test]

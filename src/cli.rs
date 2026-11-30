@@ -141,9 +141,9 @@ pub(crate) enum Command {
         /// Write a bash command/output log and token usage to this directory
         #[arg(long, value_name = "DIR")]
         trajectory_dir: Option<PathBuf>,
-        /// Maximum tool-use turns
-        #[arg(long, value_parser = parse_positive_usize, default_value = "200")]
-        max_turns: usize,
+        /// Maximum tool-use turns (default 200)
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_turns: Option<usize>,
     },
     /// Review a GitHub PR (current branch's PR or a remote PR by URL)
     Pr(pr::PrArgs),

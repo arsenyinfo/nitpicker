@@ -372,10 +372,10 @@ fn scan_think_blocks(text: &str) -> (String, Option<usize>) {
             }
         }
         let ch = rest.chars().next().expect("rest is non-empty");
-        line_clean = match ch {
-            '\n' => true,
-            c if c.is_whitespace() => line_clean,
-            _ => false,
+        line_clean = match (depth, ch) {
+            (_, '\n') => true,
+            (0, c) if !c.is_whitespace() => false,
+            _ => line_clean,
         };
         if depth == 0 {
             out.push(ch);
@@ -2543,6 +2543,10 @@ mod tests {
         assert_eq!(
             strip_think_blocks("Intro.\n  <think>hidden</think>\nAnswer."),
             "Intro.\n  \nAnswer."
+        );
+        assert_eq!(
+            strip_think_blocks("<think>a</think><think>b</think>Answer."),
+            "Answer."
         );
     }
 

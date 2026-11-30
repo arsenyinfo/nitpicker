@@ -40,7 +40,7 @@ cargo run -- pr https://github.com/owner/repo/pull/42
 cargo run -- pr https://github.com/owner/repo/pull/42 --no-comment --json
 
 # Experimental: implement a task with a bash tool (no sandbox; use a disposable checkout)
-cargo run -- --repo /tmp/scratch build "add a --base flag" --coder codex --trajectory-dir out/
+cargo run -- --repo /tmp/scratch build "add a --base flag" --coder codex --trajectory-dir /tmp/build-log
 
 # Reflect on saved sessions
 cargo run -- reflect
