@@ -421,12 +421,15 @@ impl LLMClient for CodexClient {
 fn codex_wire(model: &str, access: &str, account_id: Option<&str>) -> Responses {
     let mut config = openai::OpenAIConfig::with_key(&chatgpt::DIALECT, access);
     config.instructions = None;
+    // The Codex backend leaves top-level `instructions` out of the cached prompt prefix, so it is
+    // re-prefilled on every turn; a leading developer message (what the Codex CLI sends) caches.
+    config.dialect.quirks.responses.system_role = "developer";
     config.identity = Some(CallerIdentity {
         originator: ORIGINATOR.into(),
         user_agent: user_agent(),
     });
     config.account_id = account_id.map(str::to_owned);
-    Responses::new(config, model)
+    Responses::new(config, model).with_system_instructions_as_messages()
 }
 
 fn codex_request(completion: &Completion) -> Result<CompletionRequest> {
@@ -614,7 +617,7 @@ mod tests {
             additional_params: None,
         };
         let json = build_body_value(&completion).unwrap();
-        assert_eq!(json["instructions"], "You are a reviewer.");
+        assert!(json.get("instructions").is_none());
         assert_eq!(json["stream"], true);
         assert!(json.get("max_output_tokens").is_none());
         assert_eq!(json.get("store"), Some(&Value::Bool(false)));
@@ -632,19 +635,14 @@ mod tests {
             )]),
             "must request reasoning.encrypted_content to avoid bare rs_ id 404s"
         );
-        // instructions is top-level, not folded into an input system item
-        let has_system_input = json
-            .get("input")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .any(|i| i.get("role").and_then(Value::as_str) == Some("system"))
+        // the backend rejects `system` items and does not cache top-level `instructions`
+        assert_eq!(
+            json["input"][0],
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "You are a reviewer."}],
             })
-            .unwrap_or(false);
-        assert!(
-            !has_system_input,
-            "system must be in `instructions`, not `input`"
         );
     }
 

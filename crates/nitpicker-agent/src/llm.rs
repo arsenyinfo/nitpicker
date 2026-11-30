@@ -26,6 +26,9 @@ const BASE_BACKOFF_MS: u64 = 250;
 const MAX_BACKOFF_MS: u64 = 5_000;
 const RATE_LIMIT_BASE_BACKOFF_MS: u64 = 5_000;
 const RATE_LIMIT_MAX_BACKOFF_MS: u64 = 60_000;
+// A transport failure with no provider reply (proxy down, connection reset) can last minutes;
+// ~7 minutes of total backoff rides that out instead of killing a long agent run.
+const TRANSPORT_MAX_COMPLETION_ATTEMPTS: usize = 10;
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 32_768;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,8 +322,9 @@ fn verbatim_reasoning<'a>(item: &'a AssistantContent, text: &'a str) -> std::bor
 //   - nested tags can't leak: inner reasoning stays inside depth > 0
 //   - an unterminated block is dropped through end-of-text rather than leaking its body
 //   - a stray closing tag at depth 0 is dropped
-// note: this is content-wide, so a review that legitimately quotes a <think> tag in a code
-// snippet will have it stripped too — an accepted tradeoff for clean aggregation.
+//   - outside a block, an opening tag counts only where its line holds nothing but whitespace and
+//     other think tags before it: providers open reasoning at the start of a line, while prose that
+//     mentions `<think>` mid-sentence must survive (it used to truncate the answer there)
 /// The text outside think blocks, plus where the body of an unclosed block begins. An offset
 /// rather than a flag so recovery never re-parses tags: with several blocks or a stray closer, the
 /// first `<think>` is not the one that stayed open.
@@ -344,10 +348,11 @@ fn scan_think_blocks(text: &str) -> (String, Option<usize>) {
     let mut depth: usize = 0;
     let mut consumed = 0usize;
     let mut open_body_start = None;
+    let mut line_clean = true;
     let mut rest = text;
     while !rest.is_empty() {
         if rest.starts_with('<') {
-            if let Some(len) = match_think_tag(rest, false) {
+            if let Some(len) = match_think_tag(rest, false).filter(|_| depth > 0 || line_clean) {
                 depth += 1;
                 consumed += len;
                 if depth == 1 {
@@ -367,6 +372,11 @@ fn scan_think_blocks(text: &str) -> (String, Option<usize>) {
             }
         }
         let ch = rest.chars().next().expect("rest is non-empty");
+        line_clean = match ch {
+            '\n' => true,
+            c if c.is_whitespace() => line_clean,
+            _ => false,
+        };
         if depth == 0 {
             out.push(ch);
         }
@@ -924,6 +934,12 @@ fn retry_policy_for(class: ProviderFailureClass) -> RetryPolicy {
                 max_backoff_ms: 0,
             }
         }
+        ProviderFailureClass::Transport => RetryPolicy {
+            retry: true,
+            max_attempts: TRANSPORT_MAX_COMPLETION_ATTEMPTS,
+            base_backoff_ms: RATE_LIMIT_BASE_BACKOFF_MS,
+            max_backoff_ms: RATE_LIMIT_MAX_BACKOFF_MS,
+        },
         ProviderFailureClass::Server | ProviderFailureClass::Unknown => RetryPolicy {
             retry: true,
             max_attempts: MAX_COMPLETION_ATTEMPTS,
@@ -986,6 +1002,7 @@ enum ProviderFailureClass {
     Server,
     PermanentQuota,
     RateLimit,
+    Transport,
     ContextLength,
     NonRetryableClient,
     Unknown,
@@ -998,6 +1015,7 @@ impl ProviderFailureClass {
             Self::Server => "server",
             Self::PermanentQuota => "permanent_quota",
             Self::RateLimit => "rate_limit",
+            Self::Transport => "transport",
             Self::ContextLength => "context_length",
             Self::NonRetryableClient => "non_retryable_client",
             Self::Unknown => "unknown",
@@ -1164,6 +1182,14 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 }
 
 fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
+    let provider_error = err
+        .chain()
+        .find_map(|source| source.downcast_ref::<ProviderError>());
+    if let Some(error @ ProviderError::Http(_)) = provider_error
+        && error.is_retryable()
+    {
+        return ProviderFailureClass::Transport;
+    }
     let Some(facts) = ProviderErrorFacts::from_report(err) else {
         return ProviderFailureClass::Unknown;
     };
@@ -2511,6 +2537,16 @@ mod tests {
 
     /// A well-formed closed block is untouched by the recovery path.
     #[test]
+    fn think_tag_mentioned_mid_line_is_prose() {
+        let text = "The parser leaves an unclosed `<think>` open.\nThe rest of the answer.";
+        assert_eq!(strip_think_blocks(text), text);
+        assert_eq!(
+            strip_think_blocks("Intro.\n  <think>hidden</think>\nAnswer."),
+            "Intro.\n  \nAnswer."
+        );
+    }
+
+    #[test]
     fn closed_think_block_still_yields_only_the_answer() {
         let response = response_with(vec![AssistantContent::text(
             "<think>weighing it up</think>Verdict: ship it.",
@@ -2893,6 +2929,28 @@ mod tests {
             ProviderFailureClass::Server
         );
         assert_eq!(retry_policy(&server).max_attempts, MAX_COMPLETION_ATTEMPTS);
+
+        let reset = eyre::Report::new(ProviderError::Http(
+            rig_core::http_client::Error::instance(std::io::Error::other("conn reset")).into(),
+        ))
+        .wrap_err("Grok completion failed");
+        assert_eq!(
+            classify_provider_failure(&reset),
+            ProviderFailureClass::Transport
+        );
+        assert_eq!(
+            retry_policy(&reset).max_attempts,
+            TRANSPORT_MAX_COMPLETION_ATTEMPTS
+        );
+        assert!(!is_sticky_fallback_error(&reset));
+
+        let no_headers = eyre::Report::new(ProviderError::Http(
+            rig_core::http_client::Error::NoHeaders.into(),
+        ));
+        assert_ne!(
+            classify_provider_failure(&no_headers),
+            ProviderFailureClass::Transport
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use tracing::{Instrument, info_span};
 
 use nitpicker_agent::tools::floor_char_boundary;
 
+mod build;
 mod cli;
 mod context;
 mod debate;
@@ -34,7 +35,12 @@ mod telemetry;
 fn presets_allowed(command: &Option<Command>) -> bool {
     match command {
         None | Some(Command::Pr(_)) => true,
-        Some(Command::Ask { .. } | Command::Init { .. } | Command::Reflect { .. }) => false,
+        Some(
+            Command::Ask { .. }
+            | Command::Init { .. }
+            | Command::Reflect { .. }
+            | Command::Build { .. },
+        ) => false,
     }
 }
 
@@ -129,6 +135,7 @@ async fn run(args: Args) -> Result<Exit> {
         Some(Command::Ask { .. }) => "ask",
         Some(Command::Pr(_)) => "pr",
         Some(Command::Reflect { .. }) => "reflect",
+        Some(Command::Build { .. }) => "build",
     };
     let span = info_span!(
         "nitpicker.run",
@@ -255,6 +262,28 @@ async fn dispatch(args: Args) -> Result<Exit> {
             let preset_names = merged_presets(&args.presets, &pr_args.presets);
             // config loading happens inside run_pr so its failures honor --format json too
             return pr::run_pr(pr_args, args.common, context_files, preset_names).await;
+        }
+        Some(Command::Build {
+            task,
+            coder,
+            trajectory_dir,
+            max_turns,
+        }) => {
+            let repo = resolve_repo_root(&args.common.repo)?;
+            let config = settings::load_config(args.common.config.as_deref(), &repo)?;
+            let report = build::run_build(
+                &config,
+                build::BuildArgs {
+                    repo: &repo,
+                    task: &task,
+                    coder: coder.as_deref(),
+                    max_turns,
+                    trajectory_dir: trajectory_dir.as_deref(),
+                },
+            )
+            .await?;
+            println!("{report}");
+            return Ok(Exit::Clean);
         }
         Some(Command::Reflect {
             sessions_dir,

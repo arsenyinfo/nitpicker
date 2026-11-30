@@ -333,6 +333,16 @@ nitpicker --context-file ~/docs/rfc-42.md --context-file /tmp/spec.md
 ### Automatic Fallback Rings (`--fallback`)
 Avoid losing 10 minutes of deep review to transient 429 rate-limits. When `--fallback` is enabled, any reviewer that exhausts retries automatically hands its history and completed tool outputs to the next configured model in the ring.
 
+### Experimental: Implement a Task (`nitpicker build`)
+Let a configured reviewer model implement a task end to end with a `bash` tool plus the read-only file tools. There is no sandbox: commands run as you, in the repository, with an environment allowlist (no API keys) and a per-command timeout. Use a disposable checkout.
+
+```bash
+nitpicker --repo /tmp/scratch-checkout build "add a --base flag to the diff command"
+nitpicker build --coder grok --trajectory-dir out/ "fix the flaky retry test"
+```
+
+`--coder` picks a `[[reviewer]]` by name (default: the first). `--trajectory-dir` writes `bash.jsonl` (every command and its output) and `usage.json`. The final report goes to stdout.
+
 ### Self-Reflection (`nitpicker reflect`)
 Analyze past review sessions to diagnose recurring false positives, agent friction, and tool loops:
 

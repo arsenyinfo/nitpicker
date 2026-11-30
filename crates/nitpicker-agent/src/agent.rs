@@ -629,9 +629,17 @@ async fn run_agent_inner(
             }
 
             // phase 2: execute the whole wave concurrently so a spawn_subagent batch overlaps
-            // instead of running one-at-a-time; outcomes stay index-aligned with tool_calls
-            let outcomes = join_all(tool_calls.iter().zip(&cycle_lens).map(
-                |(call, &cycle_len)| {
+            // instead of running one-at-a-time; a wave touching an exclusive tool runs in order.
+            // outcomes stay index-aligned with tool_calls
+            let exclusive_wave = tool_calls.iter().any(|call| {
+                runtime_tools
+                    .get(call.function.name.as_str())
+                    .is_some_and(|tool| tool.exclusive())
+            });
+            let calls = tool_calls
+                .iter()
+                .zip(&cycle_lens)
+                .map(|(call, &cycle_len)| {
                     execute_tool_call(
                         ToolCallContext {
                             config: &config,
@@ -650,9 +658,17 @@ async fn run_agent_inner(
                         call.function.invalid_arguments.is_some(),
                         cycle_len,
                     )
-                },
-            ))
-            .await;
+                });
+            let outcomes = match exclusive_wave {
+                true => {
+                    let mut outcomes = Vec::with_capacity(tool_calls.len());
+                    for call in calls {
+                        outcomes.push(call.await);
+                    }
+                    outcomes
+                }
+                false => join_all(calls).await,
+            };
 
             // phase 3: fold results back in original order (tool-result ordering is load-bearing
             // for the provider, and the running counters must apply deterministically)

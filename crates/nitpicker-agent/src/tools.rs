@@ -169,6 +169,12 @@ pub trait Tool: Send + Sync {
         args: Value,
         work_dir: PathBuf,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>;
+
+    /// A tool with side effects on the working tree. A turn containing one runs its calls
+    /// sequentially in provider order instead of concurrently.
+    fn exclusive(&self) -> bool {
+        false
+    }
 }
 
 pub fn all_tools() -> HashMap<String, Arc<dyn Tool>> {

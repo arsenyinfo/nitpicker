@@ -131,6 +131,20 @@ pub(crate) enum Command {
         #[arg(long, value_parser = parse_positive_usize)]
         max_turns: Option<usize>,
     },
+    /// Experimental: let the first (or named) reviewer model implement a task with a bash tool
+    Build {
+        /// What to implement
+        task: String,
+        /// Reviewer name from the config to use as the coder (default: the first reviewer)
+        #[arg(long)]
+        coder: Option<String>,
+        /// Write a bash command/output log and token usage to this directory
+        #[arg(long, value_name = "DIR")]
+        trajectory_dir: Option<PathBuf>,
+        /// Maximum tool-use turns
+        #[arg(long, value_parser = parse_positive_usize, default_value = "200")]
+        max_turns: usize,
+    },
     /// Review a GitHub PR (current branch's PR or a remote PR by URL)
     Pr(pr::PrArgs),
     /// Reflect on past nitpicker sessions to identify patterns and friction points

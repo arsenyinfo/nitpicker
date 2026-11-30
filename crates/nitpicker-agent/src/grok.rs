@@ -48,7 +48,9 @@ const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Give up establishing a connection after this long (dead host / no route).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle (per-read) timeout so a hung completion can't pin an `llm_semaphore` permit forever.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// The reply arrives only after the model finishes reasoning, and hard turns take over two
+/// minutes: a 120s bound failed every such turn, and retrying resent the same turn.
+const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn parse_grok_version_output(output: &str) -> Option<String> {
     output
