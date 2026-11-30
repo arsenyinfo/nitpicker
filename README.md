@@ -341,6 +341,8 @@ nitpicker --repo /tmp/scratch-checkout build "add a --base flag to the diff comm
 nitpicker build --coder grok --trajectory-dir /tmp/build-log "fix the flaky retry test"
 ```
 
+It refuses to start on a dirty working tree (the coder commits with `git add -A`, which would sweep your changes into its commit); `--allow-dirty` overrides. While it runs, a progress row shows turns and tool calls with the current tool call beneath it. Afterwards, on success or failure, stderr lists the commits it made and anything left uncommitted. Ctrl-C stops the run and kills the commands it started. `--context-file` attaches a design doc or spec from outside the repo.
+
 `--coder` picks a `[[reviewer]]` by name (default: the first). `--trajectory-dir` writes `bash.jsonl` (every command and its output) and `usage.json`; keep it outside the checkout, since the coder commits with `git add -A`. The final report goes to stdout.
 
 ### Self-Reflection (`nitpicker reflect`)

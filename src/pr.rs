@@ -588,6 +588,11 @@ pub async fn run_pr(
     }
 }
 
+/// A usage error found before `run_pr`, honoring the `--json` envelope contract.
+pub(crate) fn reject_before_run(args: &PrArgs, err: eyre::Report) -> Result<crate::Exit> {
+    pr_failure_exit(args.output_format(), err, 0, &mut std::io::stdout().lock())
+}
+
 /// In json mode every failure (incl. config loading) must still leave exactly one parseable
 /// object on stdout and exit non-zero with nothing else printed; text mode hands the error
 /// back for eyre to render once on stderr.

@@ -6,6 +6,19 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `build`: a live progress row with the running tool call, terminal title, and a final
+  ✓/✗ line with compact usage; the report renders as markdown on a terminal.
+- `build` refuses a dirty working tree unless `--allow-dirty`, and prints the commits it made
+  and leftover uncommitted files to stderr, also when it fails or is interrupted.
+- `build` accepts `--context-file`; Ctrl-C and finished commands kill the bash process group,
+  so background jobs no longer hold a call open until its timeout.
+- Review-only root flags placed before a subcommand (`nitpicker --alloy ask …`) are now an
+  error instead of being silently ignored.
+- Errors print the message and its cause chain without eyre's source location; set
+  `RUST_BACKTRACE=1` for the full debug report.
+
 ## [0.11.2] - 2026-11-30
 
 `nitpicker-agent` 0.6.2
