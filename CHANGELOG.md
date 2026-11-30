@@ -6,6 +6,33 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-11-30
+
+`nitpicker-agent` 0.6.2
+
+### Added
+
+- Experimental `nitpicker build "<task>"`: a configured reviewer model implements a task with an
+  unsandboxed `bash` tool (env allowlist, timeout, head+tail output clipping) plus the read-only
+  file tools. `--coder` picks the reviewer, `--trajectory-dir` logs bash calls and token usage.
+- `Tool::exclusive()` in `nitpicker-agent`: a turn containing an exclusive tool runs its calls
+  sequentially in provider order.
+
+### Fixed
+
+- `auth = "codex"`: the system prompt is sent as a developer message so the ChatGPT backend caches
+  it; prompt cache hits rose from ~35–60% to ~90%+ of input tokens.
+- `auth = "grok"`: the per-read timeout is 600s instead of 120s; reasoning-heavy turns longer than
+  two minutes failed on every retry and surfaced as provider outages.
+- Retryable transport failures (e.g. a reset connection) now get 10 attempts with 5–60s backoff
+  instead of failing within seconds, without marking the fallback route unavailable.
+- A final answer that mentions a `<think>` tag mid-sentence is no longer truncated at the tag.
+- `auth = "agy-keyring"`: the proxy sends the `agy` 1.5.20 User-Agent; the old one got a reduced
+  model catalog (18 vs 41 models) and 404s for newer models such as `gemini-4-neon-medium`.
+- The Gemini proxy (and its keyring read) starts only when a model the run uses needs it:
+  `build` checks just the coder, debate just actor/critic/aggregator unless Alloy or fallback
+  pools all reviewers. Previously any `agy-keyring` entry in the config triggered it.
+
 ## [0.11.1] - 2026-11-25
 
 `nitpicker-agent` 0.6.1

@@ -1,5 +1,5 @@
 use eyre::{Result, WrapErr};
-use nitpicker_agent::config::Config;
+use nitpicker_agent::config::{AggregatorConfig, Config, ReviewerConfig};
 
 /// Owns the optional Gemini AG2 proxy for a run. The inner client's drop shuts the local
 /// server down, so the handle must stay bound for as long as any client may call through it —
@@ -19,9 +19,35 @@ impl GeminiProxy {
     /// clients that need the proxy fail individually at build time — with the cause attached
     /// via `startup_error` — instead of one bad AG2 slot aborting the whole run.
     pub async fn maybe_start(config: &Config) -> Self {
+        Self::start_for(&config.reviewer, Some(&config.aggregator)).await
+    }
+
+    /// Like `maybe_start`, but only for the models a run actually uses. Starting the proxy
+    /// reads the system keyring, which on macOS can block the run on an access prompt.
+    pub async fn start_for<'a>(
+        reviewers: impl IntoIterator<Item = &'a ReviewerConfig>,
+        aggregator: Option<&AggregatorConfig>,
+    ) -> Self {
+        #[cfg(feature = "antigravity")]
+        let needed = {
+            use nitpicker_agent::provider::{
+                aggregator_needs_gemini_proxy, reviewer_needs_gemini_proxy,
+            };
+            aggregator.is_some_and(aggregator_needs_gemini_proxy)
+                || reviewers.into_iter().any(reviewer_needs_gemini_proxy)
+        };
+        #[cfg(not(feature = "antigravity"))]
+        let needed = {
+            let _ = (reviewers, aggregator);
+            false
+        };
+        Self::start_if(needed).await
+    }
+
+    async fn start_if(needed: bool) -> Self {
         #[cfg(feature = "antigravity")]
         {
-            match nitpicker_agent::provider::config_needs_gemini_proxy(config) {
+            match needed {
                 true => {
                     tracing::info!("Starting Gemini proxy (agy-keyring)");
                     match crate::gemini_proxy::GeminiProxyClient::new().await {
@@ -50,7 +76,7 @@ impl GeminiProxy {
         }
         #[cfg(not(feature = "antigravity"))]
         {
-            let _ = config;
+            let _ = needed;
             Self {
                 startup_error: None,
             }
