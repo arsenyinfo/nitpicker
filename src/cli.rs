@@ -91,13 +91,43 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) alloy: bool,
 
-    /// Maximum debate rounds
-    #[arg(long, default_value = "5")]
-    pub(crate) rounds: usize,
+    /// Maximum debate rounds (default 5)
+    #[arg(long)]
+    pub(crate) rounds: Option<usize>,
 
     /// Maximum tool-use turns per agent or debate turn
     #[arg(long, value_parser = parse_positive_usize)]
     pub(crate) max_turns: Option<usize>,
+}
+
+pub(crate) const DEFAULT_ROUNDS: usize = 5;
+
+/// Root flags that `command` would silently discard: they configure the default review mode,
+/// and subcommands either have their own copy after the subcommand name or no such knob.
+pub(crate) fn ignored_root_flags(args: &Args) -> Vec<&'static str> {
+    let honors_max_turns = matches!(args.command, Some(Command::Build { .. }));
+    let honors_context_files = matches!(
+        args.command,
+        Some(Command::Ask { .. } | Command::Pr(_) | Command::Build { .. })
+    );
+    match args.command {
+        None => Vec::new(),
+        Some(_) => [
+            ("--prompt", args.prompt.is_some()),
+            ("--analyze", args.analyze.is_some()),
+            ("--no-debate", args.no_debate),
+            ("--alloy", args.alloy),
+            ("--rounds", args.rounds.is_some()),
+            ("--max-turns", args.max_turns.is_some() && !honors_max_turns),
+            (
+                "--context-file",
+                !args.context.context_file.is_empty() && !honors_context_files,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(flag, set)| set.then_some(flag))
+        .collect(),
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -131,10 +161,20 @@ pub(crate) enum Command {
         #[arg(long, value_parser = parse_positive_usize)]
         max_turns: Option<usize>,
     },
-    /// Experimental: let the first (or named) reviewer model implement a task with a bash tool
+    /// Experimental: let the first (or named) reviewer model implement a task with a bash tool.
+    /// No sandbox: commands run as you, in --repo; use a disposable checkout
+    #[command(
+        after_help = "Examples:\n  nitpicker --repo /tmp/scratch build \"add a --base flag to the diff command\"\n  nitpicker build --coder grok --context-file ../design.md \"implement the design\""
+    )]
     Build {
+        #[command(flatten)]
+        context: ContextFileArgs,
         /// What to implement
         task: String,
+        /// Start even when the working tree has uncommitted changes (the coder commits with
+        /// `git add -A`, so they would land in its commit)
+        #[arg(long)]
+        allow_dirty: bool,
         /// Reviewer name from the config to use as the coder (default: the first reviewer)
         #[arg(long)]
         coder: Option<String>,
@@ -160,6 +200,18 @@ pub(crate) enum Command {
         #[arg(long, value_name = "DIR")]
         dump: Option<PathBuf>,
     },
+}
+
+impl Command {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Command::Init { .. } => "init",
+            Command::Ask { .. } => "ask",
+            Command::Pr(_) => "pr",
+            Command::Reflect { .. } => "reflect",
+            Command::Build { .. } => "build",
+        }
+    }
 }
 
 pub(crate) fn parse_positive_usize(value: &str) -> Result<usize, String> {
@@ -327,6 +379,67 @@ mod tests {
     }
 
     #[test]
+    fn root_review_flags_before_a_subcommand_are_reported_not_dropped() {
+        let ignored = |argv: &[&str]| ignored_root_flags(&parse(argv));
+        assert_eq!(
+            ignored(&["nitpicker", "--alloy", "--rounds", "3", "build", "x"]),
+            ["--alloy", "--rounds"]
+        );
+        assert_eq!(
+            ignored(&[
+                "nitpicker",
+                "--max-turns",
+                "4",
+                "--context-file",
+                "a",
+                "build",
+                "x"
+            ]),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            ignored(&["nitpicker", "--max-turns", "4", "--prompt", "p", "ask", "x"]),
+            ["--prompt", "--max-turns"]
+        );
+        assert_eq!(
+            ignored(&["nitpicker", "--context-file", "a", "reflect"]),
+            ["--context-file"]
+        );
+        assert_eq!(
+            ignored(&[
+                "nitpicker",
+                "--alloy",
+                "--no-debate",
+                "--rounds",
+                "2",
+                "--max-turns",
+                "3"
+            ]),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn build_context_files_merge_around_the_subcommand() {
+        let args = parse(&[
+            "nitpicker",
+            "--context-file",
+            "a",
+            "build",
+            "x",
+            "--context-file",
+            "b",
+        ]);
+        let Some(Command::Build { context, .. }) = &args.command else {
+            panic!("expected build");
+        };
+        assert_eq!(
+            merged_context_files(&args.context, context),
+            [PathBuf::from("a"), PathBuf::from("b")]
+        );
+    }
+
+    #[test]
     fn execution_flags_keep_root_and_subcommand_namespaces() {
         let flags = |command| match command {
             Command::Ask {
@@ -352,7 +465,7 @@ mod tests {
             argv.extend(subcommand.clone());
             let args = parse(&argv);
             assert!(args.no_debate && args.alloy);
-            assert_eq!((args.rounds, args.max_turns), (9, Some(7)));
+            assert_eq!((args.rounds, args.max_turns), (Some(9), Some(7)));
             let (no_debate, alloy, rounds, turns) = flags(args.command.unwrap());
             assert_eq!((no_debate, alloy, rounds, turns), (false, false, 5, None));
 
@@ -369,7 +482,7 @@ mod tests {
             let args = parse(&argv);
             assert_eq!(
                 (args.no_debate, args.alloy, args.rounds, args.max_turns),
-                (false, false, 5, None)
+                (false, false, None, None)
             );
             let values = flags(args.command.unwrap());
             assert_eq!(values, (true, true, 3, Some(2)));

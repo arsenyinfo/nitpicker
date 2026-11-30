@@ -105,8 +105,12 @@ src/  — `nitpicker` binary (CLI)
   progress.rs     interactive progress formatting + tracing writer bridge for spinner-safe logs;
                   owns the text-mode, TTY-only animated OSC 0 terminal-title indicator used during runs
   build.rs        experimental `build` subcommand: one coder agent (prompt `prompts/build/coder.md`) with
-                  an unsandboxed `bash` tool (env allowlist, process group killed on timeout, stdout/stderr
-                  clipped to head+tail) plus read_file/glob/grep; `--trajectory-dir` logs bash calls and usage
+                  an unsandboxed `bash` tool (env allowlist, stdout/stderr clipped to head+tail, its process
+                  group killed when bash exits, times out, or the run is dropped) plus read_file/glob/grep.
+                  Refuses a dirty tree unless `--allow-dirty` (the coder commits with `git add -A`); one
+                  progress row plus a live line naming the running tool call (`Shown` wrapper); Ctrl-C is caught so the groups die; the
+                  commits/uncommitted files since start go to stderr on success and failure alike;
+                  `--trajectory-dir` logs bash calls and usage
   reflect.rs      Reflect subcommand: analyze saved session trajectories and synthesize improvements
   detect.rs       provider auto-detection for `init`
   context.rs      `--context-file` loading + prompt injection (ContextFile, load_context_files, append_to_prompt) and project-context discovery (build_context: CLAUDE.md/AGENTS.md)
@@ -272,7 +276,7 @@ caches (rebuilt on every register/unregister) and silently disable spans on othe
 
 `--context-file <PATH>` (repeatable) injects a file the agents' tools cannot reach — those are
 canonicalize-sandboxed to the repo, so a design doc living outside it is otherwise unreadable. The
-flag lives in `ContextFileArgs`, flattened into `Args` (root), `Command::Ask`, and `PrArgs`, and the
+flag lives in `ContextFileArgs`, flattened into `Args` (root), `Command::Ask`, `Command::Build`, and `PrArgs`, and the
 root and subcommand vectors are concatenated root-first (= command-line order) at each use site, so
 the flag works before or after the subcommand. It is deliberately **not** a clap `global` arg:
 global propagation keeps one winning occurrence list (the subcommand's), so a repeatable flag split
@@ -280,7 +284,10 @@ around the subcommand would silently drop the root's values. The scalar shared f
 `--config`, `-v`) *are* global — declared once on `CommonArgs` at the root, readable from
 `Args.common` regardless of position (`run_pr` receives them as a parameter). `init`/`reflect`
 don't flatten `ContextFileArgs`, so `--context-file` after them is a parse error rather than a
-silent no-op; before them it is ignored like every other root-only flag.
+silent no-op. Root-position review flags a subcommand would discard (`--prompt`, `--analyze`,
+`--no-debate`, `--alloy`, `--rounds`, `--max-turns` except for `build`, `--context-file` for
+`init`/`reflect`) are rejected up front by `cli::ignored_root_flags`, so root `--rounds` is an
+`Option` (default applied at use) to tell "given" from "defaulted".
 
 Loading is eager and total-budgeted (`MAX_TOTAL_BYTES`, 256 KiB): only regular files are accepted
 (a FIFO or device node would block or stream without bound). The check is an fstat on the opened

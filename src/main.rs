@@ -121,9 +121,21 @@ fn finish(outcome: Result<Exit>, stdout: &mut impl std::io::Write) -> u8 {
             }
         },
         Err(err) => {
-            eprintln!("Error: {err:?}");
+            let debug = !matches!(std::env::var("RUST_BACKTRACE").as_deref(), Err(_) | Ok("0"));
+            eprintln!("Error: {}", render_error(&err, debug));
             1
         }
+    }
+}
+
+/// The message and its causes; source locations and backtraces only in `debug` mode
+/// (`RUST_BACKTRACE` set).
+fn render_error(err: &eyre::Report, debug: bool) -> String {
+    match debug {
+        true => format!("{err:?}"),
+        false => err.chain().skip(1).fold(err.to_string(), |out, cause| {
+            format!("{out}\n  caused by: {cause}")
+        }),
     }
 }
 
@@ -131,11 +143,7 @@ fn finish(outcome: Result<Exit>, stdout: &mut impl std::io::Write) -> u8 {
 async fn run(args: Args) -> Result<Exit> {
     let command = match &args.command {
         None => "review",
-        Some(Command::Init { .. }) => "init",
-        Some(Command::Ask { .. }) => "ask",
-        Some(Command::Pr(_)) => "pr",
-        Some(Command::Reflect { .. }) => "reflect",
-        Some(Command::Build { .. }) => "build",
+        Some(command) => command.name(),
     };
     let span = info_span!(
         "nitpicker.run",
@@ -163,6 +171,20 @@ async fn dispatch(args: Args) -> Result<Exit> {
     }
     if args.common.fallback && !fallback_allowed(&args.command) {
         eyre::bail!("--fallback applies to review and ask modes only");
+    }
+    match (&args.command, cli::ignored_root_flags(&args).as_slice()) {
+        (_, []) | (None, _) => {}
+        (Some(command), flags) => {
+            let name = command.name();
+            let err = eyre::eyre!(
+                "{} before `{name}` would be ignored: these root flags configure the default review; see `nitpicker {name} --help` for its own options",
+                flags.join(", ")
+            );
+            return match command {
+                Command::Pr(pr_args) => pr::reject_before_run(pr_args, err),
+                _ => Err(err),
+            };
+        }
     }
 
     // note: no json panic hook. reviewer work runs in tokio::spawn tasks whose
@@ -264,25 +286,35 @@ async fn dispatch(args: Args) -> Result<Exit> {
             return pr::run_pr(pr_args, args.common, context_files, preset_names).await;
         }
         Some(Command::Build {
+            context,
             task,
+            allow_dirty,
             coder,
             trajectory_dir,
             max_turns,
         }) => {
             let repo = resolve_repo_root(&args.common.repo)?;
             let config = settings::load_config(args.common.config.as_deref(), &repo)?;
+            let task = context::append_to_prompt(
+                task,
+                &context::load_context_files(&merged_context_files(&args.context, &context))?,
+            );
             let report = build::run_build(
                 &config,
                 build::BuildArgs {
                     repo: &repo,
                     task: &task,
                     coder: coder.as_deref(),
-                    max_turns: max_turns.or(args.max_turns).unwrap_or(build::DEFAULT_MAX_TURNS),
+                    max_turns: max_turns
+                        .or(args.max_turns)
+                        .unwrap_or(build::DEFAULT_MAX_TURNS),
                     trajectory_dir: trajectory_dir.as_deref(),
+                    allow_dirty,
+                    verbose: args.common.verbose,
                 },
             )
             .await?;
-            println!("{report}");
+            build::print_report(&report);
             return Ok(Exit::Clean);
         }
         Some(Command::Reflect {
@@ -364,7 +396,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
             &prompt,
             &config,
             debate::DebateOptions {
-                max_rounds: args.rounds,
+                max_rounds: args.rounds.unwrap_or(cli::DEFAULT_ROUNDS),
                 max_turns,
                 verbose: args.common.verbose,
                 task: prompts::RunTask::Review {
@@ -782,6 +814,15 @@ mod tests {
         assert_eq!(finish(Err(eyre::eyre!("boom")), &mut Vec::new()), 1);
         assert_eq!(finish(Ok(Exit::Degraded), &mut FailingFlush), 1);
         assert_eq!(finish(Ok(Exit::Clean), &mut FailingFlush), 0);
+    }
+
+    #[test]
+    fn errors_render_their_cause_chain_without_a_location() {
+        let err = eyre::eyre!("root cause").wrap_err("failed to load config");
+        assert_eq!(
+            render_error(&err, false),
+            "failed to load config\n  caused by: root cause"
+        );
     }
 
     #[test]

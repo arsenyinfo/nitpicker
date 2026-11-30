@@ -24,7 +24,7 @@ members = ["crates/nitpicker-agent"]
 
 [dependencies]
 nitpicker-agent = { path = "crates/nitpicker-agent", version = "0.6.2" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "net", "signal"] }
 futures = "0.3"
 rig-core = "0.46"
 serde = { version = "1", features = ["derive"] }

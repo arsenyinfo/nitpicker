@@ -328,13 +328,24 @@ fn floor_display_width_boundary(message: &str, max_columns: usize) -> usize {
     boundary
 }
 
+/// One line of untrusted text for stderr: control characters become U+FFFD.
+pub(crate) fn sanitize_line(line: &str) -> String {
+    line.chars()
+        .map(|c| match c.is_control() {
+            true => char::REPLACEMENT_CHARACTER,
+            false => c,
+        })
+        .collect()
+}
+
 fn normalize_whitespace(message: &str) -> String {
     let mut normalized = String::new();
     for part in message.split_whitespace() {
         if !normalized.is_empty() {
             normalized.push(' ');
         }
-        normalized.push_str(part);
+        // model-authored text must not drive the terminal
+        normalized.push_str(&sanitize_line(part));
     }
     normalized
 }
