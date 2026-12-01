@@ -779,7 +779,7 @@ pub async fn run_reflect(args: ReflectArgs) -> Result<()> {
     )
     .await?;
 
-    println!("{report}");
+    crate::output::print_markdown(&report);
 
     Ok(())
 }

@@ -302,19 +302,22 @@ async fn run_debate_side(
     round: usize,
 ) -> DebateTurnResult {
     let pb = env.lane_progress.clone();
-    let role = colored_role_stderr(side.role);
-    pb.set_message(crate::progress::bar_message(format!(
-        "{role} · round {round} — debating…"
-    )));
+    let role = side.role;
+    pb.set_message(role_bar_message(
+        role,
+        &format!(" · round {round} — debating…"),
+    ));
     let msg = build_turn_message(env.topic, verdicts, round, side.role);
     let start = std::time::Instant::now();
     let progress_pb = pb.clone();
-    let progress_role = role.clone();
     let progress = (!env.verbose).then_some(Arc::new(move |progress: AgentProgress| {
-        progress_pb.set_message(crate::progress::bar_message(format!(
-            "{progress_role} · round {round} — debating… ({} turns, {} tool calls, {} subagents)",
-            progress.turns, progress.tool_calls, progress.subagents_spawned
-        )));
+        progress_pb.set_message(role_bar_message(
+            role,
+            &format!(
+                " · round {round} — debating… ({} turns, {} tool calls, {} subagents)",
+                progress.turns, progress.tool_calls, progress.subagents_spawned
+            ),
+        ));
     }) as Arc<dyn Fn(AgentProgress) + Send + Sync>);
 
     let session_agent = format!("{}-{round}", side.session_stem);
@@ -353,17 +356,20 @@ async fn run_debate_side(
     }
 
     let elapsed = start.elapsed().as_secs();
-    pb.set_message(crate::progress::bar_message(format!(
-        "{role} ✓ round {round} ({} turns, {} tool calls, {} subagents, {}, {} out, {elapsed}s)",
-        result.turns,
-        result.tool_calls,
-        result.subagents_spawned,
-        crate::progress::input_with_cache_share(
-            result.usage.input_tokens,
-            result.usage.cached_input_tokens
+    pb.set_message(role_bar_message(
+        role,
+        &format!(
+            " ✓ round {round} ({} turns, {} tool calls, {} subagents, {}, {} out, {elapsed}s)",
+            result.turns,
+            result.tool_calls,
+            result.subagents_spawned,
+            crate::progress::input_with_cache_share(
+                result.usage.input_tokens,
+                result.usage.cached_input_tokens
+            ),
+            crate::progress::compact_tokens(result.usage.output_tokens)
         ),
-        crate::progress::compact_tokens(result.usage.output_tokens)
-    )));
+    ));
     if env.live_output && env.verbose && env.stdout_ok && stdout_is_terminal() {
         println!();
         env.skin.print_text(&result.verdict.text);
@@ -424,6 +430,15 @@ fn colored_role(role: &str) -> String {
         format!("{}{role}\x1b[0m", role_color(role))
     } else {
         role.to_string()
+    }
+}
+
+/// `bar_message` replaces control characters, so the harness's own role color is applied after it.
+fn role_bar_message(role: &str, rest: &str) -> String {
+    let plain = crate::progress::bar_message(format!("{role}{rest}"));
+    match (use_stderr_color(), plain.strip_prefix(role)) {
+        (true, Some(tail)) => format!("{}{role}\x1b[0m{tail}", role_color(role)),
+        _ => plain,
     }
 }
 

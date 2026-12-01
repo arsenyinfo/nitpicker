@@ -7,7 +7,100 @@
 use eyre::Result;
 use nitpicker_agent::llm::TokenUsage;
 use serde::Serialize;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
+
+/// Renders a markdown report on an interactive stdout; piped stdout gets it verbatim.
+pub(crate) fn print_markdown(report: &str) {
+    match std::io::stdout().is_terminal() && crate::progress::color_env_allows() {
+        true => termimad::MadSkin::default().print_text(&flatten_links(report)),
+        false => println!("{report}"),
+    }
+}
+
+/// termimad has no link syntax and prints `[label](url)` verbatim; reduce each link to its
+/// label, keeping the url only when it says something the label doesn't.
+fn flatten_links(markdown: &str) -> String {
+    let mut in_fence = false;
+    markdown
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            match trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                true => {
+                    in_fence = !in_fence;
+                    line.to_string()
+                }
+                false if in_fence => line.to_string(),
+                false => flatten_line_links(line),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn flatten_line_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(ch) = rest.chars().next() {
+        let consumed = match ch {
+            '`' => code_span_len(rest),
+            '[' if !out.ends_with('!') => match parse_link(rest) {
+                Some((label, url, len)) => {
+                    match label.trim_matches('`') == url {
+                        true => out.push_str(label),
+                        false => out.push_str(&format!("{label} ({url})")),
+                    }
+                    rest = &rest[len..];
+                    continue;
+                }
+                None => 1,
+            },
+            _ => ch.len_utf8(),
+        };
+        out.push_str(&rest[..consumed]);
+        rest = &rest[consumed..];
+    }
+    out
+}
+
+/// Length of the code span opening `s`, or of the bare backtick run when it never closes.
+fn code_span_len(s: &str) -> usize {
+    let ticks = s.len() - s.trim_start_matches('`').len();
+    let fence = &s[..ticks];
+    match s[ticks..].find(fence) {
+        Some(end) => ticks + end + ticks,
+        None => ticks,
+    }
+}
+
+/// `[label](url)` at the start of `s` → (label, url, consumed bytes).
+fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
+    let close = s.find("](")?;
+    let label = &s[1..close];
+    let url_start = close + 2;
+    let mut depth = 0usize;
+    let url_len = s[url_start..].find(|c| match c {
+        '(' => {
+            depth += 1;
+            false
+        }
+        ')' if depth == 0 => true,
+        ')' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })?;
+    let url = &s[url_start..url_start + url_len];
+    match label.contains('[')
+        || label.is_empty()
+        || url.is_empty()
+        || url.contains(char::is_whitespace)
+    {
+        true => None,
+        false => Some((label, url, url_start + url_len + 1)),
+    }
+}
 
 /// stdout shape for the `pr` subcommand. `Text` keeps the legacy human output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -209,6 +302,28 @@ pub fn write_json<T: Serialize>(out: &mut impl Write, value: &T) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flatten_links_drops_redundant_urls_and_keeps_informative_ones() {
+        assert_eq!(
+            flatten_links("| 1 | [`src/pr.rs`](src/pr.rs) | 54 KiB |"),
+            "| 1 | `src/pr.rs` | 54 KiB |"
+        );
+        assert_eq!(
+            flatten_links("see [the docs](https://x.dev/a) now"),
+            "see the docs (https://x.dev/a) now"
+        );
+        assert_eq!(
+            flatten_links("[Pando](https://w.org/Pando_(tree)), [x](x)"),
+            "Pando (https://w.org/Pando_(tree)), x"
+        );
+    }
+
+    #[test]
+    fn flatten_links_leaves_code_images_and_non_links_alone() {
+        let untouched = "`[a](b)` ![img](p.png) [not a link] arr[0](x y)\n```\n[a](a)\n```";
+        assert_eq!(flatten_links(untouched), untouched);
+    }
+
     use super::*;
 
     fn coverage(preset: &str, attempted: usize, succeeded: usize) -> PresetCoverage {

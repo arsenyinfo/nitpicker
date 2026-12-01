@@ -1090,7 +1090,7 @@ async fn run_review_inner(
 
     match format {
         OutputFormat::Text => {
-            println!("{report}");
+            crate::output::print_markdown(&report);
             if !args.no_comment {
                 post_comment(url_for_gh, repo, &format!("{report}{FOOTER}"))?;
             }

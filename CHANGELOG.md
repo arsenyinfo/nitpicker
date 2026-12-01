@@ -6,6 +6,15 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The final report of review, `ask`, `pr`, and `reflect` renders as markdown on an interactive
+  terminal (`NO_COLOR` or piped stdout keeps raw markdown); links show as their label.
+
+### Fixed
+
+- Debate progress rows showed raw `�[96m` escape codes instead of colored role names.
+
 ## [0.11.3] - 2026-12-01
 
 `nitpicker-agent` 0.6.3

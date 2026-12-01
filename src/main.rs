@@ -253,7 +253,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
                     },
                 )
                 .await?;
-                println!("{}", outcome.report);
+                output::print_markdown(&outcome.report);
                 if args.common.verbose {
                     eprintln!(
                         "\nTranscript saved to: {}",
@@ -276,7 +276,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
                 },
             )
             .await?;
-            println!("{}", outcome.report);
+            output::print_markdown(&outcome.report);
             return Ok(Exit::from_degraded(outcome.degraded));
         }
         Some(Command::Pr(pr_args)) => {
@@ -314,7 +314,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
                 },
             )
             .await?;
-            build::print_report(&report);
+            output::print_markdown(&report);
             return Ok(Exit::Clean);
         }
         Some(Command::Reflect {
@@ -409,7 +409,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
             },
         )
         .await?;
-        println!("{}", outcome.report);
+        output::print_markdown(&outcome.report);
         if args.common.verbose {
             eprintln!(
                 "\nTranscript saved to: {}",
@@ -434,7 +434,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
             },
         )
         .await?;
-        println!("{}", outcome.report);
+        output::print_markdown(&outcome.report);
         Ok(Exit::from_degraded(outcome.degraded))
     }
 }
