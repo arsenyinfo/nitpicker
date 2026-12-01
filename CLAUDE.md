@@ -343,13 +343,14 @@ path surfaces after the clone/checkout but still before the first model call.
 ### LLM abstraction (`llm.rs`)
 
 - `LLMClient` trait: one method, `completion(Completion) -> Result<CompletionResponse>`
-- `TokenUsage::from_provider` takes Rig 0.46's normalized usage. Input already includes cache reads and writes; never add them again. Missing counts become zero, and nitpicker computes its own `total_tokens = input + output` with saturation.
+- `TokenUsage::from_provider` takes Rig's normalized usage. Input already includes cache reads and writes; never add them again. Missing counts become zero, and nitpicker computes its own `total_tokens = input + output` with saturation.
 - `CompletionResponse::text()` strips inline `<think>` blocks. Outside a block, an opening tag counts only at the start of a line (after whitespace or other think tags), so prose mentioning `<think>` mid-sentence survives. For an unterminated block it only recovers a suffix when the structured reasoning matches the block prefix at a word boundary. Reasoning blocks are concatenated without separators since gateways can split them mid-sentence.
 - `RigClient` uses Rig's normalized responses, preserving their assistant origin for native replay. Anthropic and Foundry use tools/system cache markers plus the moving top-level breakpoint; custom Anthropic gateways remain uncached. OpenRouter retries Gemini thought-signature rejections once with reasoning dropped from the history.
 - OpenCode Console and Go use Rig's catalog to select the wire. Go takes an opaque ID scoped to `run_agent` (including retries and compaction); subagents receive their own ID.
 - `AlloyClient` wraps model/client/token-cap slots and picks one at random per call (XBOW Alloy technique); `new_with_fallback_routes` keeps that random first choice and then tries the remaining shared routes in priority order. `PriorityClient` uses the same completion-boundary routing with a fixed first slot for non-Alloy fallback.
-- `RetryingLLM<C>` uses jittered exponential backoff (4 attempts, 250ms–5s; rate limits get 8 attempts at 5s–60s; retryable transport failures — `ProviderError::Http` whose inner error is retryable, e.g. a reset connection — get 10 attempts at 5s–60s without marking the fallback route unavailable). It uses Rig's typed `ProviderError` and structured error bodies; the outer 5xx status wins over nested quota data. Permanent quota errors skip retries and mark the fallback route unavailable. Azure/Codex refresh decisions read the same status.
-- Anthropic's API requires a cap; `RigClient` substitutes 8192 when the caller sends none. Empty normalized replies retain their finish reason and usage for `empty_response_diagnosis`.
+- `RetryingLLM<C>` uses jittered exponential backoff (4 attempts, 250ms–5s; rate limits get 8 attempts at 5s–60s; retryable transport failures — `ProviderError::Http` whose inner error is transient (e.g. a reset connection), `Truncated`, or `Stalled` — get 10 attempts at 5s–60s without marking the fallback route unavailable; a permanent `Http` error is not retried). It uses Rig's typed `ProviderError` and structured error bodies; the outer 5xx status wins over nested quota data. Permanent quota errors skip retries and mark the fallback route unavailable. Azure/Codex refresh decisions read the same status.
+- `CompletionResponse::from_rig` promotes a reply containing a tool call to `ToolUse` unless the wire reason is truncating (`Length` → `MaxTokens`, `ContentFilter`): a call cut off mid-arguments is never executed, and the agent bails or fails over instead.
+- Anthropic's API requires a cap; `RigClient` substitutes 32768 when the caller sends none. Empty normalized replies retain their finish reason and usage for `empty_response_diagnosis`.
 - Always wrap clients with `.with_retry()` — the OAuth Gemini path is no exception
 - `AzureAdClient` (in `azure.rs`, feature `azure`) is a refreshing decorator: it acquires an AAD bearer token via the Azure SDK and rebuilds the inner rig client just before the token expires. Built in `provider.rs` when `auth = "azure-ad"`, then wrapped with `.with_retry()` like every other client. Since 401 is non-retryable, it also force-refreshes once on a 401 (detected via the same chain-walk as the retry classifiers). `ensure_client` uses double-checked locking so concurrent callers (e.g. parallel subagents sharing the client) don't each refresh; the 401-refresh path dedups the same way but gates on **client identity** rather than expiry (the token was rejected despite not being clock-expired, so an expiry re-check would wrongly skip the refresh) — a burst of concurrent 401s triggers exactly one token fetch.
 
@@ -414,8 +415,8 @@ Claude Sonnet 5.5 (`claude-sonnet-5-5`) for Anthropic, Mistral Large 4
 (`mistral-large-4`), DeepSeek V4.1 Flash 1017 (`deepseek/deepseek-v4.1-flash-1017`)
 for OpenRouter, MiniMax M3.1 Flash (`MiniMax-M3.1-Flash`), and
 `databricks-claude-sonnet-5-5` for Databricks. Ollama's no-model-discovered fallback
-is `qwen3.5:4b`. Existing user configs are not rewritten. The OpenAI Chat Completions
-adapter includes GPT-6 in its `max_completion_tokens` compatibility check.
+is `qwen3.5:4b`. Existing user configs are not rewritten. Rig's OpenAI dialect renames
+`max_tokens` to `max_completion_tokens` for reasoning models (GPT-5+ and the o-series).
 
 Config hierarchy (first wins):
 1. `--config <path>` (explicit)

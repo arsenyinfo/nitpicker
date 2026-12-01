@@ -175,20 +175,11 @@ impl CompletionResponse {
         response: rig_core::completion::CompletionResponse,
         model: String,
     ) -> Self {
-        use rig_core::completion::FinishReason as RigFinish;
         if let Some(request_id) = &response.provider_request_id {
             debug!(model, provider_request_id = %bounded(request_id), "provider response received");
         }
-        let reason = match response.finish_reason() {
-            Some(RigFinish::Stop) => FinishReason::Stop,
-            Some(RigFinish::Length) => FinishReason::MaxTokens,
-            Some(RigFinish::ToolCalls) => FinishReason::ToolUse,
-            Some(RigFinish::Other(reason)) => FinishReason::Other(reason),
-            Some(other) => FinishReason::Other(format!("{other:?}")),
-            None => FinishReason::None,
-        };
         Self {
-            finish_reason: resolve_finish_reason(&response.choice, reason),
+            finish_reason: resolve_finish_reason(&response.choice, response.finish_reason()),
             origin: Some(response.origin),
             choice: response.choice,
             usage: TokenUsage::from_provider(&response.usage),
@@ -1185,10 +1176,14 @@ fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
     let provider_error = err
         .chain()
         .find_map(|source| source.downcast_ref::<ProviderError>());
-    if let Some(error @ ProviderError::Http(_)) = provider_error
-        && error.is_retryable()
+    if let Some(
+        error @ (ProviderError::Http(_) | ProviderError::Truncated | ProviderError::Stalled(_)),
+    ) = provider_error
     {
-        return ProviderFailureClass::Transport;
+        return match error.is_retryable() {
+            true => ProviderFailureClass::Transport,
+            false => ProviderFailureClass::NonRetryableClient,
+        };
     }
     let Some(facts) = ProviderErrorFacts::from_report(err) else {
         return ProviderFailureClass::Unknown;
@@ -1324,20 +1319,6 @@ fn jitter_factor() -> f64 {
         .unwrap_or(0);
     let scaled = (nanos % 1000) as f64 / 1000.0;
     0.5 + scaled
-}
-
-fn normalize_completion_error(err: ProviderError) -> eyre::Report {
-    let empty_response = matches!(
-        &err,
-        ProviderError::Response(msg)
-            if msg.contains("no message or tool call") || msg.contains("no choices")
-    );
-    let report = eyre::Report::new(err);
-    if empty_response {
-        report.wrap_err("empty response from model (no message or tool call)")
-    } else {
-        report
-    }
 }
 
 /// OpenRouter fails a Gemini turn over between upstreams (Vertex, AI Studio), and each rejects
@@ -1555,7 +1536,7 @@ impl LLMClient for OpenCodeClient {
         let response = model
             .call(request)
             .await
-            .map_err(normalize_completion_error)
+            .map_err(eyre::Report::new)
             .wrap_err_with(|| format!("{provider} completion failed for model '{model_name}'"))?;
         Ok(CompletionResponse::from_rig(response, model_name))
     }
@@ -1602,18 +1583,8 @@ impl RigClient {
 }
 
 impl LLMClient for RigClient {
-    async fn completion(&self, mut completion: Completion) -> Result<CompletionResponse> {
+    async fn completion(&self, completion: Completion) -> Result<CompletionResponse> {
         let model_name = completion.model.clone();
-        if matches!(self, Self::OpenAi(_))
-            && model_needs_max_completion_tokens(&model_name)
-            && let Some(max) = completion.max_tokens.take()
-        {
-            let extra = serde_json::json!({ "max_completion_tokens": max });
-            completion.additional_params = Some(match completion.additional_params.take() {
-                Some(existing) => merge_json(existing, extra),
-                None => extra,
-            });
-        }
         let mut request = CompletionRequest::from(completion);
         let response = match self {
             Self::Anthropic(config, caching) => {
@@ -1649,7 +1620,7 @@ impl LLMClient for RigClient {
                 }
             }
         }
-        .map_err(normalize_completion_error)
+        .map_err(eyre::Report::new)
         .wrap_err_with(|| format!("completion failed for model '{model_name}'"))?;
         Ok(CompletionResponse::from_rig(response, model_name))
     }
@@ -1671,46 +1642,26 @@ pub fn create_gemini_client_with_proxy(
     Ok(client.with_retry().into_arc())
 }
 
-fn model_needs_max_completion_tokens(model: &str) -> bool {
-    model.starts_with("o1")
-        || model.starts_with("o3")
-        || model.starts_with("o4")
-        || model.starts_with("gpt-4o")
-        || model.starts_with("gpt-4.1")
-        || model.starts_with("gpt-4.5")
-        || model.starts_with("gpt-5")
-        || model.starts_with("gpt-6")
-}
-
-/// Deep-merge `extra` over `base`: nested objects are merged recursively; on a scalar/type
-/// conflict `extra` wins. Used to overlay computed request params without discarding caller-set
-/// ones (e.g. a Gemini `generation_config` the caller supplied alongside its own keys).
-pub(crate) fn merge_json(base: Value, extra: Value) -> Value {
-    match (base, extra) {
-        (Value::Object(mut base_obj), Value::Object(extra_obj)) => {
-            for (k, v) in extra_obj {
-                let merged = match base_obj.remove(&k) {
-                    Some(existing) => merge_json(existing, v),
-                    None => v,
-                };
-                base_obj.insert(k, merged);
-            }
-            Value::Object(base_obj)
-        }
-        (_, extra) => extra,
-    }
-}
-
-/// A structured tool call in the choice overrides the wire finish reason: providers can pair
-/// tool calls with `stop`-like reasons, and `CompletionResponse::tool_calls()` only surfaces
-/// calls when the reason is `ToolUse`.
-fn resolve_finish_reason(choice: &[AssistantContent], wire_reason: FinishReason) -> FinishReason {
-    match choice
+/// A structured tool call overrides a non-truncating wire reason: providers pair tool calls with
+/// `stop`-like or missing reasons, and `CompletionResponse::tool_calls()` only surfaces calls
+/// under `ToolUse`. A reply cut by the output limit or a content filter stays truncated, so its
+/// possibly partial calls are never executed.
+fn resolve_finish_reason(
+    choice: &[AssistantContent],
+    wire: Option<rig_core::completion::FinishReason>,
+) -> FinishReason {
+    use rig_core::completion::FinishReason as RigFinish;
+    let has_tool_call = choice
         .iter()
-        .any(|content| matches!(content, AssistantContent::ToolCall(_)))
-    {
-        true => FinishReason::ToolUse,
-        false => wire_reason,
+        .any(|content| matches!(content, AssistantContent::ToolCall(_)));
+    match (wire, has_tool_call) {
+        (Some(RigFinish::Length), _) => FinishReason::MaxTokens,
+        (Some(RigFinish::ContentFilter), _) => FinishReason::Other("content_filter".to_string()),
+        (_, true) | (Some(RigFinish::ToolCalls), false) => FinishReason::ToolUse,
+        (Some(RigFinish::Stop), false) => FinishReason::Stop,
+        (Some(RigFinish::Other(reason)), false) => FinishReason::Other(reason),
+        (Some(other), false) => FinishReason::Other(format!("{other:?}")),
+        (None, false) => FinishReason::None,
     }
 }
 
@@ -2803,19 +2754,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_json_is_deep_and_extra_wins() {
-        // nested objects merge recursively; scalar conflicts resolve to `extra`.
-        let merged = merge_json(
-            json!({"generation_config": {"temperature": 0.2}, "a": 1}),
-            json!({"generation_config": {"max_output_tokens": 50}, "a": 2}),
-        );
-        assert_eq!(
-            merged,
-            json!({"generation_config": {"temperature": 0.2, "max_output_tokens": 50}, "a": 2})
-        );
-    }
-
-    #[test]
     fn gemini_params_preserve_caller_config() {
         // A caller's safety settings and nested generation_config must survive the computed overlay.
         let params = gemini_wire_body(gemini_completion(
@@ -2935,7 +2873,7 @@ mod tests {
         assert_eq!(retry_policy(&server).max_attempts, MAX_COMPLETION_ATTEMPTS);
 
         let reset = eyre::Report::new(ProviderError::Http(
-            rig_core::http_client::Error::instance(std::io::Error::other("conn reset")).into(),
+            rig_core::http_client::Error::transient(std::io::Error::other("conn reset")).into(),
         ))
         .wrap_err("Grok completion failed");
         assert_eq!(
@@ -2948,11 +2886,17 @@ mod tests {
         );
         assert!(!is_sticky_fallback_error(&reset));
 
-        let no_headers = eyre::Report::new(ProviderError::Http(
-            rig_core::http_client::Error::NoHeaders.into(),
+        let permanent = eyre::Report::new(ProviderError::Http(
+            rig_core::http_client::Error::permanent(std::io::Error::other("bad request")).into(),
         ));
-        assert_ne!(
-            classify_provider_failure(&no_headers),
+        assert_eq!(
+            classify_provider_failure(&permanent),
+            ProviderFailureClass::NonRetryableClient
+        );
+
+        let truncated = eyre::Report::new(ProviderError::Truncated);
+        assert_eq!(
+            classify_provider_failure(&truncated),
             ProviderFailureClass::Transport
         );
     }
@@ -3239,8 +3183,8 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_normalization_preserves_typed_provider_source() {
-        let err = normalize_completion_error(CompletionError::from_http_response(
+    fn typed_provider_error_keeps_status_and_quota_facts() {
+        let err = eyre::Report::new(CompletionError::from_http_response(
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":{"type":"insufficient_quota"}}"#,
         ));
@@ -3262,7 +3206,8 @@ mod tests {
     /// Providers can pair tool calls with `stop`-like wire reasons; `tool_calls()` only
     /// surfaces calls under `ToolUse`, so the override losing would silently end the agent loop.
     #[test]
-    fn a_structured_tool_call_overrides_any_wire_finish_reason() {
+    fn a_structured_tool_call_overrides_a_non_truncating_wire_reason() {
+        use rig_core::completion::FinishReason as RigFinish;
         let alone = vec![tool_call_content()];
         let beside_text = vec![
             AssistantContent::text("narration before the call"),
@@ -3270,26 +3215,49 @@ mod tests {
         ];
         for choice in [alone, beside_text] {
             for wire in [
-                FinishReason::Stop,
-                FinishReason::MaxTokens,
-                FinishReason::None,
-                FinishReason::Other("length_capped".to_string()),
+                Some(RigFinish::Stop),
+                Some(RigFinish::ToolCalls),
+                None,
+                Some(RigFinish::Other("end_turn".to_string())),
             ] {
                 assert_eq!(resolve_finish_reason(&choice, wire), FinishReason::ToolUse);
             }
         }
     }
 
+    /// A tool call in a reply cut by the output limit may carry partial arguments: the turn must
+    /// surface as truncated so the agent bails or fails over instead of executing it.
+    #[test]
+    fn a_truncated_reply_never_surfaces_its_tool_calls() {
+        use rig_core::completion::FinishReason as RigFinish;
+        let choice = vec![tool_call_content()];
+        let length = CompletionResponse {
+            finish_reason: resolve_finish_reason(&choice, Some(RigFinish::Length)),
+            choice: choice.clone(),
+            origin: None,
+            usage: TokenUsage::default(),
+            selected_model: None,
+        };
+        assert_eq!(length.finish_reason, FinishReason::MaxTokens);
+        assert!(length.tool_calls().is_none());
+        let filtered = resolve_finish_reason(&choice, Some(RigFinish::ContentFilter));
+        assert_eq!(filtered, FinishReason::Other("content_filter".to_string()));
+    }
+
     #[test]
     fn without_tool_calls_the_wire_finish_reason_stands() {
+        use rig_core::completion::FinishReason as RigFinish;
         let choice = vec![AssistantContent::text("done")];
-        for wire in [
-            FinishReason::Stop,
-            FinishReason::MaxTokens,
-            FinishReason::None,
-            FinishReason::Other("content_filter".to_string()),
+        for (wire, expected) in [
+            (Some(RigFinish::Stop), FinishReason::Stop),
+            (Some(RigFinish::Length), FinishReason::MaxTokens),
+            (None, FinishReason::None),
+            (
+                Some(RigFinish::Other("refusal".to_string())),
+                FinishReason::Other("refusal".to_string()),
+            ),
         ] {
-            assert_eq!(resolve_finish_reason(&choice, wire.clone()), wire);
+            assert_eq!(resolve_finish_reason(&choice, wire), expected);
         }
     }
 

@@ -15,8 +15,8 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "io-util"] }
-rig-core = "0.46"
-rig-reqwest = { version = "0.46", features = ["rustls"] }
+rig-core = "0.47"
+rig-reqwest = { version = "0.47", features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 futures = "0.3"

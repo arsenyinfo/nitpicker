@@ -18,6 +18,15 @@ Notable user-visible changes are recorded here. The format follows
   error instead of being silently ignored.
 - Errors print the message and its cause chain without eyre's source location; set
   `RUST_BACKTRACE=1` for the full debug report.
+- `nitpicker-agent`: rig 0.47. Grok sets `store: false` through rig's `Responses::with_store`,
+  and the OpenAI `max_completion_tokens` rename is left to rig's dialect.
+
+### Fixed
+
+- A reply cut off at the output limit (or by a content filter) no longer executes its possibly
+  partial tool calls; it surfaces as truncated, so the agent bails or fails over.
+- Permanent transport errors are no longer retried; truncated replies get the transport retry
+  policy.
 
 ## [0.11.2] - 2026-11-30
 
