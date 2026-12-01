@@ -101,7 +101,8 @@ src/  — `nitpicker` binary (CLI)
   debate.rs       sequential actor/critic debate loop → meta-review
   pr.rs           GitHub PR subcommand: fetch metadata via gh, review, post comment
   presets.rs      review presets: built-in rubric registry, CLI/config resolution, synthesis-failure wrapping
-  output.rs       JSON output contract for `pr --json` (OutputFormat, PrReviewOutput, emit_json)
+  output.rs       JSON output contract for `pr --json` (OutputFormat, PrReviewOutput, emit_json);
+                  `print_markdown` renders final reports via termimad on a TTY (links flattened), raw otherwise
   progress.rs     interactive progress formatting + tracing writer bridge for spinner-safe logs;
                   owns the text-mode, TTY-only animated OSC 0 terminal-title indicator used during runs
   build.rs        experimental `build` subcommand: one coder agent (prompt `prompts/build/coder.md`) with

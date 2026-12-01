@@ -171,15 +171,6 @@ pub(crate) async fn run_build(config: &Config, args: BuildArgs<'_>) -> Result<St
     Ok(result.text)
 }
 
-/// Renders the coder's markdown report on an interactive stdout; piped stdout gets it verbatim.
-pub(crate) fn print_report(report: &str) {
-    use std::io::IsTerminal;
-    match std::io::stdout().is_terminal() && crate::progress::color_env_allows() {
-        true => termimad::MadSkin::default().print_text(report),
-        false => println!("{report}"),
-    }
-}
-
 async fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
     tokio::process::Command::new("git")
         .args(args)
