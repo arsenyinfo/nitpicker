@@ -441,7 +441,6 @@ fn codex_request(completion: &Completion) -> Result<CompletionRequest> {
         "Codex auth requires a system prompt: this completion had no `instructions`"
     );
     let mut request = CompletionRequest::from(completion.clone());
-    request.max_tokens = None;
     request.options.cache_key = Some(codex_prompt_cache_key(completion)?);
     Ok(request)
 }

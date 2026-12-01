@@ -494,7 +494,7 @@ impl GrokClient {
             rig_reqwest::ReqwestClient::from(self.proxy_http.clone()),
         );
         let response = model
-            .call(grok_request(completion))
+            .call(CompletionRequest::from(completion.clone()))
             .await
             .wrap_err("Grok completion failed")?;
         Ok(CompletionResponse::from_rig(
@@ -540,23 +540,8 @@ impl LLMClient for GrokClient {
 
 fn grok_wire(model: &str, access: &str) -> Responses {
     let config = openai::OpenAIConfig::new(access).with_base_url(GROK_PROXY_BASE_URL);
-    Responses::new(config, model)
-}
-
-fn grok_request(completion: &Completion) -> CompletionRequest {
-    let mut request = CompletionRequest::from(completion.clone());
     // Keep server-side storage disabled so multi-turn replay stays stateless, matching Grok CLI.
-    let store_false = serde_json::json!({ "store": false });
-    request.additional_params = Some(match request.additional_params.take() {
-        Some(serde_json::Value::Object(mut map)) => {
-            map.entry("store".to_string())
-                .or_insert(serde_json::Value::Bool(false));
-            serde_json::Value::Object(map)
-        }
-        Some(other) => other,
-        None => store_false,
-    });
-    request
+    Responses::new(config, model).with_store(false)
 }
 
 fn is_rotation_4xx(err: &eyre::Report) -> bool {
@@ -680,7 +665,7 @@ mod tests {
         };
         let wire = grok_wire(&completion.model, "unused");
         let encoded = wire
-            .encode(grok_request(&completion), Mode::Unary)
+            .encode(CompletionRequest::from(completion), Mode::Unary)
             .expect("encoding Grok Responses request");
         assert_eq!(
             encoded.request.uri().to_string(),
