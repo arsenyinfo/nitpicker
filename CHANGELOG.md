@@ -6,6 +6,10 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-01
+
+`nitpicker-agent` 0.6.3
+
 ### Changed
 
 - `build`: a live progress row with the running tool call, terminal title, and a final
