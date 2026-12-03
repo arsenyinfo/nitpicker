@@ -109,6 +109,7 @@ fn build_init_config(
         auth: agg.auth.map(str::to_string),
         azure_scope: None,
         azure_credentials: None,
+        reasoning: None,
     };
 
     // Fallback needs a second route even when debate is disabled. OpenRouter free selection can
@@ -180,6 +181,7 @@ fn make_reviewer(d: &detect::Detected, prefer_openrouter_free: bool) -> config::
         auth: d.auth.map(str::to_string),
         azure_scope: None,
         azure_credentials: None,
+        reasoning: None,
     }
 }
 

@@ -662,6 +662,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         };
         let wire = grok_wire(&completion.model, "unused");
         let encoded = wire

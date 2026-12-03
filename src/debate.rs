@@ -734,6 +734,7 @@ async fn run_debate_inner(
         tool_choice: None,
         max_tokens: Some(config.aggregator_max_tokens()),
         additional_params: None,
+        reasoning: None,
     };
     let pb = make_spinner(&mp);
     pb.set_prefix(colored_role_stderr("Meta-review"));

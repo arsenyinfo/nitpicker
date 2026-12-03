@@ -304,6 +304,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         }
     }
 

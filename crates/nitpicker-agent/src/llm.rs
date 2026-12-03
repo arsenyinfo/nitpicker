@@ -41,6 +41,37 @@ pub struct Completion {
     pub tool_choice: Option<ToolChoice>,
     pub max_tokens: Option<u64>,
     pub additional_params: Option<Value>,
+    #[serde(default)]
+    pub reasoning: Option<ReasoningEffort>,
+}
+
+/// Per-model reasoning setting, mapped to Rig's portable `GenerationOptions::reasoning`. A wire or
+/// model that cannot honour it fails the request rather than silently ignoring it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl From<ReasoningEffort> for rig_core::completion::Reasoning {
+    fn from(effort: ReasoningEffort) -> Self {
+        use rig_core::completion::Effort;
+        match effort {
+            ReasoningEffort::Off => Self::Off,
+            ReasoningEffort::Minimal => Self::Effort(Effort::Minimal),
+            ReasoningEffort::Low => Self::Effort(Effort::Low),
+            ReasoningEffort::Medium => Self::Effort(Effort::Medium),
+            ReasoningEffort::High => Self::Effort(Effort::High),
+            ReasoningEffort::Xhigh => Self::Effort(Effort::XHigh),
+            ReasoningEffort::Max => Self::Effort(Effort::Max),
+        }
+    }
 }
 
 impl Completion {
@@ -81,6 +112,7 @@ impl From<Completion> for rig_core::completion::CompletionRequest {
         request.max_tokens = value.max_tokens;
         request.additional_params = value.additional_params;
         request.tool_choice = value.tool_choice;
+        request.options.reasoning = value.reasoning.map(Into::into);
         request
     }
 }
@@ -406,6 +438,44 @@ pub trait LLMClientDyn: Send + Sync {
     /// safely be shared by `Arc`.
     fn fork_for_agent(&self) -> Option<Arc<dyn LLMClientDyn>> {
         None
+    }
+}
+
+/// Stamps a route's reasoning setting onto every request it serves, so agent turns, subagents,
+/// compaction, and fallback/Alloy routing all carry the setting of the model actually called.
+pub struct ReasoningClient {
+    inner: Arc<dyn LLMClientDyn>,
+    effort: ReasoningEffort,
+}
+
+impl ReasoningClient {
+    pub fn wrap(
+        inner: Arc<dyn LLMClientDyn>,
+        effort: Option<ReasoningEffort>,
+    ) -> Arc<dyn LLMClientDyn> {
+        match effort {
+            Some(effort) => Arc::new(Self { inner, effort }),
+            None => inner,
+        }
+    }
+}
+
+impl LLMClientDyn for ReasoningClient {
+    fn completion(
+        &self,
+        mut completion: Completion,
+    ) -> Pin<Box<dyn Future<Output = Result<CompletionResponse>> + Send + '_>> {
+        completion.reasoning = Some(self.effort);
+        self.inner.completion(completion)
+    }
+
+    fn fork_for_agent(&self) -> Option<Arc<dyn LLMClientDyn>> {
+        self.inner.fork_for_agent().map(|inner| {
+            Arc::new(Self {
+                inner,
+                effort: self.effort,
+            }) as Arc<dyn LLMClientDyn>
+        })
     }
 }
 
@@ -1185,6 +1255,9 @@ fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
             false => ProviderFailureClass::NonRetryableClient,
         };
     }
+    if matches!(provider_error, Some(ProviderError::UnsupportedOption(_))) {
+        return ProviderFailureClass::NonRetryableClient;
+    }
     let Some(facts) = ProviderErrorFacts::from_report(err) else {
         return ProviderFailureClass::Unknown;
     };
@@ -1729,6 +1802,7 @@ mod tests {
             tool_choice: None,
             max_tokens: Some(999),
             additional_params: None,
+            reasoning: None,
         }
     }
 
@@ -1894,6 +1968,42 @@ mod tests {
             .find(|message| message["role"] == "tool")
             .unwrap();
         assert_eq!(tool_reply["tool_call_id"], "call_1");
+    }
+
+    #[tokio::test]
+    async fn reasoning_follows_the_route_that_serves_the_request() {
+        let (first, first_calls) = recording_slot("first", None, true);
+        let (second, second_calls) = recording_slot("second", None, false);
+        let first = FallbackSlot::new(
+            ReasoningClient::wrap(first.client(), Some(ReasoningEffort::Xhigh)),
+            "first",
+            None,
+        );
+        let second = FallbackSlot::new(
+            ReasoningClient::wrap(second.client(), Some(ReasoningEffort::Off)),
+            "second",
+            None,
+        );
+        let client = PriorityClient::new(vec![first, second]).unwrap();
+
+        client.completion(test_completion()).await.unwrap();
+
+        assert_eq!(
+            first_calls.lock().unwrap()[0].reasoning,
+            Some(ReasoningEffort::Xhigh)
+        );
+        assert_eq!(
+            second_calls.lock().unwrap()[0].reasoning,
+            Some(ReasoningEffort::Off)
+        );
+    }
+
+    #[test]
+    fn unsupported_option_is_not_retried() {
+        let err = eyre::Report::new(ProviderError::UnsupportedOption(
+            rig_core::completion::UnsupportedOption::new("reasoning", "openai", "gpt-4o", "no"),
+        ));
+        assert!(is_non_retryable_client_error(&err));
     }
 
     #[tokio::test]
@@ -2684,6 +2794,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         }
         .into();
         assert!(without_reasoning(request).is_none());
@@ -2709,6 +2820,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         }
         .into();
         let kept: Vec<Message> = without_reasoning(request)
@@ -2737,6 +2849,7 @@ mod tests {
             tool_choice: None,
             max_tokens,
             additional_params,
+            reasoning: None,
         }
     }
 

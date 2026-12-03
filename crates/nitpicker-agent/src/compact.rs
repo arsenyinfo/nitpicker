@@ -241,6 +241,7 @@ fn compaction_completion(
         // Unset (the default) leaves the summary's length to the instructions.
         max_tokens: model.max_tokens,
         additional_params: None,
+        reasoning: None,
     }
 }
 

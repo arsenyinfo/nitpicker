@@ -614,6 +614,7 @@ mod tests {
             tool_choice: None,
             max_tokens: Some(4096),
             additional_params: None,
+            reasoning: None,
         };
         let json = build_body_value(&completion).unwrap();
         assert!(json.get("instructions").is_none());
@@ -656,6 +657,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         };
         assert!(build_body_value(&completion).is_err());
     }
@@ -679,6 +681,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         };
         let mut later_turn = first.clone();
         later_turn.history = vec![
@@ -698,6 +701,23 @@ mod tests {
     }
 
     #[test]
+    fn build_body_maps_reasoning_effort() {
+        let completion = Completion {
+            model: "gpt-5.4".to_string(),
+            prompt: Message::user("hello"),
+            preamble: Some("sys".to_string()),
+            history: vec![],
+            tools: vec![],
+            tool_choice: None,
+            max_tokens: None,
+            additional_params: None,
+            reasoning: Some(crate::llm::ReasoningEffort::Xhigh),
+        };
+        let json = build_body_value(&completion).unwrap();
+        assert_eq!(json["reasoning"]["effort"], "xhigh");
+    }
+
+    #[test]
     fn build_body_preserves_existing_additional_params() {
         let completion = Completion {
             model: "gpt-5.4".to_string(),
@@ -708,6 +728,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: Some(json!({ "reasoning": { "effort": "low" } })),
+            reasoning: None,
         };
         let json = build_body_value(&completion).unwrap();
         assert_eq!(json.get("store"), Some(&Value::Bool(false)));
@@ -725,6 +746,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         };
 
         let body = build_body_value(&completion).unwrap();
@@ -767,6 +789,7 @@ mod tests {
             tool_choice: None,
             max_tokens: None,
             additional_params: None,
+            reasoning: None,
         };
 
         let body = build_body_value(&completion).unwrap();

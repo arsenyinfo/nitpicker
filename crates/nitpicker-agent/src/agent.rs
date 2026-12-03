@@ -567,6 +567,7 @@ async fn run_agent_inner(
             tool_choice,
             max_tokens: config.max_tokens,
             additional_params: None,
+            reasoning: None,
         };
 
         // throttled so this call counts against the global in-flight cap; the permit is released

@@ -1974,7 +1974,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nitpicker"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "nitpicker-agent"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "azure_core",
  "azure_identity",

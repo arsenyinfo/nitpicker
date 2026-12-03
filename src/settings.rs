@@ -187,4 +187,35 @@ mod tests {
         "#;
         assert!(toml::from_str::<config::Config>(toml_str).is_err());
     }
+
+    #[test]
+    fn reasoning_accepts_effort_words_only() {
+        let config_with = |value: &str| {
+            format!(
+                r#"
+                [aggregator]
+                model = "m"
+                provider = "anthropic"
+                reasoning = {value}
+
+                [[reviewer]]
+                model = "m"
+                provider = "openai"
+                reasoning = {value}
+                "#
+            )
+        };
+        let config: config::Config = toml::from_str(&config_with(r#""xhigh""#)).expect("parses");
+        assert_eq!(
+            config.reviewer[0].reasoning,
+            Some(nitpicker_agent::llm::ReasoningEffort::Xhigh)
+        );
+        assert_eq!(
+            config.aggregator.reasoning,
+            Some(nitpicker_agent::llm::ReasoningEffort::Xhigh)
+        );
+        for invalid in [r#""extreme""#, "16000", r#"{ budget = 16000 }"#] {
+            assert!(toml::from_str::<config::Config>(&config_with(invalid)).is_err());
+        }
+    }
 }

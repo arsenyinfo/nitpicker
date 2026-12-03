@@ -203,6 +203,7 @@ mod tests {
                 auth: Some("codex".to_string()),
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             },
             reviewer: vec![ReviewerConfig {
                 name: "r".to_string(),
@@ -215,6 +216,7 @@ mod tests {
                 auth: Some("codex".to_string()),
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             }],
             presets,
         }

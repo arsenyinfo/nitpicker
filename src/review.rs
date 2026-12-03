@@ -347,6 +347,7 @@ async fn run_review_inner(
                 tool_choice: None,
                 max_tokens: Some(config.aggregator_max_tokens()),
                 additional_params: None,
+                reasoning: None,
             },
             role: "aggregator",
             failure_context: presets.map(|presets| {
