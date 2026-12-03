@@ -4,7 +4,7 @@ use crate::config::{
     AggregatorConfig, ClientSettings, ProviderType, ReviewerConfig, is_azure_ad_auth,
     is_codex_auth, is_grok_auth,
 };
-use crate::llm::{LLMClient, LLMClientDyn, LLMProvider, WithRetryExt};
+use crate::llm::{LLMClient, LLMClientDyn, LLMProvider, ReasoningClient, WithRetryExt};
 use eyre::Result;
 use std::sync::Arc;
 
@@ -87,6 +87,17 @@ pub fn provider_from_config(
 }
 
 fn build_client_from_settings(
+    settings: ClientSettings<'_>,
+    proxy_url: Option<&str>,
+) -> Result<Arc<dyn LLMClientDyn>> {
+    let reasoning = settings.reasoning;
+    Ok(ReasoningClient::wrap(
+        build_transport_client(settings, proxy_url)?,
+        reasoning,
+    ))
+}
+
+fn build_transport_client(
     settings: ClientSettings<'_>,
     proxy_url: Option<&str>,
 ) -> Result<Arc<dyn LLMClientDyn>> {
@@ -177,6 +188,7 @@ mod tests {
             auth: Some("agy-keyring".to_string()),
             azure_scope: None,
             azure_credentials: None,
+            reasoning: None,
         }
     }
 
@@ -206,6 +218,7 @@ mod tests {
             auth: Some("agy-keyring".to_string()),
             azure_scope: None,
             azure_credentials: None,
+            reasoning: None,
         };
         let err = error_of(build_aggregator_client(&agg, None));
         assert_eq!(err, "Gemini proxy required but not available");

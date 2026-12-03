@@ -1,3 +1,4 @@
+use crate::llm::ReasoningEffort;
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -63,6 +64,10 @@ pub struct AggregatorConfig {
     pub api_key_env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// Reasoning effort for this model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+    /// `max`). Unset sends nothing, so the provider's default applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
     /// AAD scope for `auth = "azure-ad"` (defaults to the Cognitive Services scope).
@@ -91,6 +96,10 @@ pub struct ReviewerConfig {
     pub max_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_threshold: Option<u64>,
+    /// Reasoning effort for this model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+    /// `max`). Unset sends nothing, so the provider's default applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
     /// AAD scope for `auth = "azure-ad"` (defaults to the Cognitive Services scope).
@@ -111,6 +120,7 @@ pub(crate) struct ClientSettings<'a> {
     pub(crate) api_key_env: Option<&'a str>,
     pub(crate) azure_scope: Option<&'a str>,
     pub(crate) azure_credentials: Option<&'a str>,
+    pub(crate) reasoning: Option<ReasoningEffort>,
 }
 
 impl<'a> From<&'a ReviewerConfig> for ClientSettings<'a> {
@@ -122,6 +132,7 @@ impl<'a> From<&'a ReviewerConfig> for ClientSettings<'a> {
             api_key_env: reviewer.api_key_env.as_deref(),
             azure_scope: reviewer.azure_scope.as_deref(),
             azure_credentials: reviewer.azure_credentials.as_deref(),
+            reasoning: reviewer.reasoning,
         }
     }
 }
@@ -135,6 +146,7 @@ impl<'a> From<&'a AggregatorConfig> for ClientSettings<'a> {
             api_key_env: agg.api_key_env.as_deref(),
             azure_scope: agg.azure_scope.as_deref(),
             azure_credentials: agg.azure_credentials.as_deref(),
+            reasoning: agg.reasoning,
         }
     }
 }
@@ -572,6 +584,7 @@ mod tests {
             api_key_env: None,
             azure_scope: None,
             azure_credentials: None,
+            reasoning: None,
         }
     }
 
@@ -710,6 +723,7 @@ mod tests {
                 auth: Some("codex".to_string()),
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             },
             reviewer: vec![ReviewerConfig {
                 name: "r".to_string(),
@@ -722,6 +736,7 @@ mod tests {
                 auth: Some("codex".to_string()),
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             }],
             presets: None,
         }
@@ -795,6 +810,7 @@ mod tests {
             auth: Some("codex".to_string()),
             azure_scope: None,
             azure_credentials: None,
+            reasoning: None,
         });
         assert!(config.validate().is_ok());
     }
@@ -863,6 +879,7 @@ mod tests {
                 auth: auth.map(str::to_string),
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             };
             let agg = AggregatorConfig {
                 model: String::new(),
@@ -873,6 +890,7 @@ mod tests {
                 auth: auth.map(str::to_string),
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             };
             for (role, settings) in [
                 ("reviewer", ClientSettings::from(&reviewer)),

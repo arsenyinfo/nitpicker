@@ -189,6 +189,7 @@ provider = "anthropic"
 name = "gpt"
 model = "gpt-6.1-sol"
 provider = "openai"
+reasoning = "high"     # off | minimal | low | medium | high | xhigh | max
 
 # Reviewer 3 (Fast / Inexpensive via OpenRouter)
 [[reviewer]]
@@ -198,6 +199,10 @@ provider = "openrouter"
 ```
 
 > **Tip:** Pair different model families to avoid shared blind spots.
+
+`reasoning` (on `[[reviewer]]` and `[aggregator]`) sets the model's reasoning effort; unset leaves the
+provider default. It belongs to the model, so Alloy picks and fallback routes send their own setting.
+A model or provider that can't honor it fails the request instead of ignoring it.
 
 ---
 

@@ -326,6 +326,7 @@ async fn smoke_test_call(
         tool_choice: None,
         max_tokens: Some(32),
         additional_params: None,
+        reasoning: None,
     };
 
     let result = tokio::time::timeout(
@@ -832,6 +833,7 @@ mod tests {
                 auth: None,
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             },
             reviewer: vec![ReviewerConfig {
                 name: String::new(),
@@ -844,6 +846,7 @@ mod tests {
                 auth: None,
                 azure_scope: None,
                 azure_credentials: None,
+                reasoning: None,
             }],
             presets: None,
         }
@@ -879,6 +882,7 @@ mod tests {
             auth: None,
             azure_scope: None,
             azure_credentials: None,
+            reasoning: None,
         });
 
         resolve_free_models_with_fallback(&mut config, true)

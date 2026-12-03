@@ -6,6 +6,18 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-03
+
+`nitpicker-agent` 0.7.0
+
+### Added
+
+- `reasoning = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"` on `[[reviewer]]`
+  and `[aggregator]` sets the model's reasoning effort. A model that can't honor it fails the
+  request (not retried; fallback moves to the next route).
+- `nitpicker-agent`: `Completion` gains a `reasoning: Option<ReasoningEffort>` field (breaking for
+  struct literals); `ReasoningClient::wrap` stamps a route's setting onto its requests.
+
 ### Changed
 
 - The final report of review, `ask`, `pr`, and `reflect` renders as markdown on an interactive

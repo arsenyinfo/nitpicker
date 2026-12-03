@@ -1,6 +1,6 @@
 [package]
 name = "nitpicker"
-version = "0.11.3"
+version = "0.11.4"
 edition = "2024"
 rust-version = "1.97.1"
 default-run = "nitpicker"
@@ -23,7 +23,7 @@ path = "src/main.rs"
 members = ["crates/nitpicker-agent"]
 
 [dependencies]
-nitpicker-agent = { path = "crates/nitpicker-agent", version = "0.6.3" }
+nitpicker-agent = { path = "crates/nitpicker-agent", version = "0.7.0" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "net", "signal"] }
 futures = "0.3"
 rig-core = "0.47"

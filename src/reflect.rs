@@ -603,6 +603,7 @@ async fn analyze_session(
         tool_choice: None,
         max_tokens: Some(1536),
         additional_params: None,
+        reasoning: None,
     };
     Ok(throttled_completion(&semaphore, &client, completion)
         .await?
