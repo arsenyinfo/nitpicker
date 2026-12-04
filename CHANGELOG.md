@@ -6,6 +6,12 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A model request the server accepted but never answered held its reviewer until the review
+  deadline. Model API clients now give up after 30 s connecting and 300 s without a response,
+  and the retry policy sends the request again.
+
 ## [0.11.4] - 2026-12-03
 
 `nitpicker-agent` 0.7.0
