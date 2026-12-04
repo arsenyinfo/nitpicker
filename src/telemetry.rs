@@ -188,11 +188,19 @@ impl Telemetry {
     }
 }
 
+/// Build the fallback filter when `RUST_LOG` is unset. `rig-core` logs a `WARN` on every
+/// unmodeled provider wire event (e.g. `response.metadata`), which floods stderr and pushes
+/// callers into piping through `grep -v` (masking our exit code). Keep `ERROR`s visible and
+/// let an explicit `RUST_LOG` override everything.
+fn default_env_filter(default_level: &str) -> EnvFilter {
+    EnvFilter::new(format!("{default_level},rig_core::driver=error"))
+}
+
 /// Install the global subscriber. `default_level` applies when `RUST_LOG` is unset. Logs go to
 /// stderr — stdout is reserved for the deliverable so `pr --json` stays a single object.
 pub fn init(default_level: &str) -> Telemetry {
     let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| default_env_filter(default_level));
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(progress::stderr_log_writer)
         .with_target(false)
@@ -493,5 +501,29 @@ mod tests {
             "span scope leaked into the log line: {output:?}"
         );
         assert_eq!(*names.0.lock().unwrap(), vec!["chat"]);
+    }
+
+    #[test]
+    fn default_filter_silences_rig_core_driver_warnings_but_keeps_errors() {
+        let sink = Sink::default();
+        let writer_sink = sink.clone();
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_writer(move || writer_sink.clone())
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .compact()
+            .with_filter(default_env_filter("info").and(filter_fn(|meta| !meta.is_span())));
+        let subscriber = tracing_subscriber::registry().with(fmt_layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "rig_core::driver", "skipping unmodeled wire payload");
+            tracing::error!(target: "rig_core::driver", "driver fatal");
+            tracing::warn!(target: "nitpicker", "real warning");
+        });
+
+        let output = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(!output.contains("skipping unmodeled"), "{output:?}");
+        assert!(output.contains("driver fatal"), "{output:?}");
+        assert!(output.contains("real warning"), "{output:?}");
     }
 }

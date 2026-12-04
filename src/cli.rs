@@ -79,6 +79,11 @@ pub(crate) struct Args {
     )]
     pub(crate) prompt: Option<String>,
 
+    /// Git ref to diff against instead of the auto-detected default branch
+    /// (e.g. HEAD~1, origin/feat/foo, or HEAD for uncommitted changes only)
+    #[arg(long, value_name = "REF", conflicts_with = "analyze")]
+    pub(crate) base: Option<String>,
+
     /// Analyze existing code instead of reviewing changes
     #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
     pub(crate) analyze: Option<PathBuf>,
@@ -114,6 +119,7 @@ pub(crate) fn ignored_root_flags(args: &Args) -> Vec<&'static str> {
         None => Vec::new(),
         Some(_) => [
             ("--prompt", args.prompt.is_some()),
+            ("--base", args.base.is_some()),
             ("--analyze", args.analyze.is_some()),
             ("--no-debate", args.no_debate),
             ("--alloy", args.alloy),
@@ -498,5 +504,22 @@ mod tests {
                 assert!(Args::try_parse_from(argv).is_err());
             }
         }
+    }
+
+    #[test]
+    fn base_flag_applies_to_default_review_only() {
+        let args = parse(&["nitpicker", "--base", "HEAD~1", "--prompt", "check"]);
+        assert_eq!(args.base.as_deref(), Some("HEAD~1"));
+        assert!(ignored_root_flags(&args).is_empty());
+
+        assert!(Args::try_parse_from(["nitpicker", "--base", "main", "--analyze"]).is_err());
+        assert_eq!(
+            ignored_root_flags(&parse(&["nitpicker", "--base", "main", "ask", "x"])),
+            ["--base"]
+        );
+        assert_eq!(
+            ignored_root_flags(&parse(&["nitpicker", "--base", "main", "pr"])),
+            ["--base"]
+        );
     }
 }

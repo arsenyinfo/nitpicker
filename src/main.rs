@@ -348,13 +348,12 @@ async fn dispatch(args: Args) -> Result<Exit> {
     let repo = resolve_repo_root(&args.common.repo)?;
 
     let mut config = settings::load_config(args.common.config.as_deref(), &repo)?;
-    // Resolve presets and CLI-only routing validation before free-model resolution: pure usage
-    // errors must fail before any network call (the resolver can run live smoke completions).
+    // Resolve presets, CLI-only routing validation, diff/base snapshot, and context files before
+    // free-model resolution: local usage/git errors must fail fast before any network call
+    // (the resolver can run live smoke completions).
     let presets = presets::resolve(&args.presets.preset, &config)?;
     let (use_alloy, use_fallback) =
         settings::resolve_routing_modes(&config, args.alloy, args.common.fallback)?;
-    settings::finalize_routing_config(&mut config, use_fallback).await?;
-    let config = config;
     let max_turns = config.max_turns(args.max_turns)?;
 
     let scope = match args.analyze {
@@ -369,7 +368,7 @@ async fn dispatch(args: Args) -> Result<Exit> {
         };
         build_analysis_prompt(path_opt, args.prompt.as_deref())
     } else {
-        let base = detect_diff_context(&repo)?;
+        let base = detect_diff_context(&repo, args.base.as_deref())?;
         match args.prompt {
             Some(p) => format!("{base}\n\nAdditional instructions: {p}"),
             None => base,
@@ -379,6 +378,9 @@ async fn dispatch(args: Args) -> Result<Exit> {
         prompt,
         &context::load_context_files(&args.context.context_file)?,
     );
+
+    settings::finalize_routing_config(&mut config, use_fallback).await?;
+    let config = config;
 
     if use_alloy && args.no_debate {
         eprintln!("warning: --alloy has no effect with --no-debate");
@@ -491,15 +493,18 @@ pub(crate) struct BaseBranch {
 const MAX_SNAPSHOT_FILES: usize = 500;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
 
-pub fn detect_diff_context(repo: &Path) -> Result<String> {
+pub fn detect_diff_context(repo: &Path, explicit_base: Option<&str>) -> Result<String> {
     let branch = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = branch.trim();
 
-    if branch == "HEAD" {
+    if branch == "HEAD" && explicit_base.is_none() {
         eyre::bail!("detached HEAD state: checkout a branch before running nitpicker");
     }
 
-    let base = detect_base_branch(repo);
+    let base = match explicit_base {
+        Some(base_ref) => Some(resolve_explicit_base(repo, base_ref)?),
+        None => detect_base_branch(repo),
+    };
     let head_sha = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_string();
     let working_tree = run_git(repo, &["status", "--short"])?;
     let working_tree_files = nonempty_lines(&working_tree);
@@ -507,9 +512,7 @@ pub fn detect_diff_context(repo: &Path) -> Result<String> {
 
     let base_snapshot = match base.as_ref() {
         Some(base) => {
-            let base_sha = run_git(repo, &["rev-parse", &base.revision])?
-                .trim()
-                .to_string();
+            let base_sha = resolve_commit_oid(repo, &base.revision)?;
             let merge_base = run_git_optional(repo, &["merge-base", &base_sha, &head_sha])?
                 .map(|sha| sha.trim().to_string())
                 .filter(|sha| !sha.is_empty());
@@ -554,11 +557,15 @@ pub fn detect_diff_context(repo: &Path) -> Result<String> {
         );
     }
 
+    let branch_label = match branch {
+        "HEAD" => "(detached HEAD)".to_string(),
+        name => format!("`{name}`"),
+    };
     let mut snapshot = format!(
         "Review the following changes. This review snapshot was captured once before reviewers \
 fan out; treat its revisions and file maps as immutable orientation for this run.\n\n\
 ## Frozen review snapshot\n\
-- Branch: `{branch}`\n\
+- Branch: {branch_label}\n\
 - HEAD: `{head_sha}`\n"
     );
 
@@ -696,6 +703,34 @@ fn append_snapshot_file_sections(
     output.push_str(&committed);
     output.push_str(WORKING_TREE_HEADING);
     output.push_str(&working_tree);
+}
+
+/// Resolve a Git revision to its peeled commit SHA in two steps: first `rev-parse --verify` on
+/// the unmodified expression (so commit-message selectors like `:/pattern` do not absorb the
+/// `^{commit}` suffix), then peel the resulting OID with `^{commit}` to reject non-commits.
+fn resolve_commit_oid(repo: &Path, rev: &str) -> Result<String> {
+    let oid = run_git(repo, &["rev-parse", "--verify", rev])?
+        .trim()
+        .to_string();
+    Ok(run_git(
+        repo,
+        &["rev-parse", "--verify", &format!("{oid}^{{commit}}")],
+    )?
+    .trim()
+    .to_string())
+}
+
+fn resolve_explicit_base(repo: &Path, base_ref: &str) -> Result<BaseBranch> {
+    let trimmed = base_ref.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        eyre::bail!("invalid --base ref `{base_ref}`");
+    }
+    resolve_commit_oid(repo, trimmed)
+        .wrap_err_with(|| format!("invalid --base ref `{trimmed}`"))?;
+    Ok(BaseBranch {
+        name: trimmed.to_string(),
+        revision: trimmed.to_string(),
+    })
 }
 
 pub(crate) fn detect_base_branch(repo: &Path) -> Option<BaseBranch> {
@@ -972,7 +1007,7 @@ mod tests {
         std::fs::write(repo.join("committed.txt"), "working tree\n").unwrap();
         std::fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
 
-        let context = detect_diff_context(repo).unwrap();
+        let context = detect_diff_context(repo, None).unwrap();
         for expected in [
             "## Frozen review snapshot".to_string(),
             "- Branch: `feature`".to_string(),
@@ -1031,7 +1066,7 @@ mod tests {
         .unwrap();
 
         assert!(run_git(repo, &["merge-base", "main", "HEAD"]).is_err());
-        let context = detect_diff_context(repo).unwrap();
+        let context = detect_diff_context(repo, None).unwrap();
         assert!(context.len() <= MAX_SNAPSHOT_BYTES);
     }
 
@@ -1068,5 +1103,82 @@ mod tests {
         let mut snapshot = String::new();
         append_snapshot_file_sections(&mut snapshot, Some(&files), &files);
         assert!(snapshot.len() <= MAX_SNAPSHOT_BYTES);
+    }
+
+    #[test]
+    fn explicit_base_scopes_stacked_branches_uncommitted_only_and_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let commit_file = |name: &str, body: &str, msg: &str| {
+            std::fs::write(repo.join(name), body).unwrap();
+            run_git(repo, &["add", name]).unwrap();
+            run_git(
+                repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    msg,
+                ],
+            )
+            .unwrap();
+            run_git(repo, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+
+        run_git(repo, &["init", "-b", "main"]).unwrap();
+        commit_file("root.txt", "root\n", "root");
+
+        run_git(repo, &["checkout", "-b", "feat-a"]).unwrap();
+        let feat_a_sha = commit_file("a.txt", "a\n", "feat-a");
+
+        run_git(repo, &["checkout", "-b", "feat-b"]).unwrap();
+        let feat_b_sha = commit_file("b.txt", "b\n", "feat-b");
+
+        // Stacked branch: --base feat-a includes only feat-b's commit, not feat-a's.
+        let stacked = detect_diff_context(repo, Some("feat-a")).unwrap();
+        assert!(stacked.contains(&format!("- Base: `feat-a` @ `{feat_a_sha}`")));
+        assert!(stacked.contains(&format!("git diff {feat_a_sha} {feat_b_sha} --")));
+        assert!(stacked.contains("b.txt"), "expected b.txt:\n{stacked}");
+        assert!(!stacked.contains("a.txt"), "unexpected a.txt:\n{stacked}");
+
+        // Commit-message selector (:/pattern) resolves without absorbing ^{commit}.
+        let by_msg = detect_diff_context(repo, Some(":/feat-a")).unwrap();
+        assert!(by_msg.contains(&format!("- Base: `:/feat-a` @ `{feat_a_sha}`")));
+        assert!(by_msg.contains("b.txt"), "expected b.txt:\n{by_msg}");
+        assert!(!by_msg.contains("a.txt"), "unexpected a.txt:\n{by_msg}");
+
+        // --base HEAD with clean working tree has no changes to review.
+        let clean_err = detect_diff_context(repo, Some("HEAD")).unwrap_err();
+        assert!(
+            clean_err.to_string().contains("no changes to review"),
+            "unexpected error: {clean_err}"
+        );
+
+        // --base HEAD with dirty working tree reviews only uncommitted changes.
+        std::fs::write(repo.join("dirty.txt"), "wip\n").unwrap();
+        let uncommitted_only = detect_diff_context(repo, Some("HEAD")).unwrap();
+        assert!(uncommitted_only.contains("?? dirty.txt"));
+        assert!(!uncommitted_only.contains("b.txt"));
+        assert!(!uncommitted_only.contains("a.txt"));
+        std::fs::remove_file(repo.join("dirty.txt")).unwrap();
+
+        // Invalid or flag-like --base refs are rejected.
+        assert!(detect_diff_context(repo, Some("no-such-ref")).is_err());
+        assert!(detect_diff_context(repo, Some("--all")).is_err());
+        assert!(detect_diff_context(repo, Some("   ")).is_err());
+
+        // Detached HEAD works with an explicit --base, still rejected without one.
+        run_git(repo, &["checkout", "--detach", "HEAD"]).unwrap();
+        assert!(detect_diff_context(repo, None).is_err());
+        let detached = detect_diff_context(repo, Some("HEAD~1")).unwrap();
+        assert!(detached.contains("- Branch: (detached HEAD)"));
+        assert!(detached.contains("b.txt"));
+        assert!(!detached.contains("a.txt"));
     }
 }
