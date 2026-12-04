@@ -6,8 +6,19 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-04
+
+### Added
+
+- `--base <REF>` on default diff review compares against an explicit Git commit ref instead of
+  the auto-detected default branch (e.g. stacked branches `--base origin/feat/foo`, top commit
+  `--base HEAD~1`, uncommitted-only `--base HEAD`, or commit-message selectors `:/pattern`).
+  Works on detached HEAD, conflicts with `--analyze`, and fails fast before provider discovery.
+
 ### Fixed
 
+- Silenced `rig_core::driver` `WARN skipping unmodeled wire payload` log spam in the default
+  `EnvFilter` (keeping `ERROR` logs and full `RUST_LOG` override intact).
 - A model request the server accepted but never answered held its reviewer until the review
   deadline. Model API clients now give up after 30 s connecting and 300 s without a response,
   and the retry policy sends the request again.

@@ -1025,7 +1025,7 @@ async fn run_review_inner(
         "\n\n---\n🔍 Reviewed by [nitpicker](https://github.com/arsenyinfo/nitpicker)";
 
     let format = args.output_format();
-    let diff_context = crate::detect_diff_context(repo)?;
+    let diff_context = crate::detect_diff_context(repo, None)?;
     let full_prompt = crate::context::append_to_prompt(
         build_pr_prompt(meta, comments, &diff_context, args.prompt.as_deref()),
         &crate::context::load_context_files(context_files)?,
