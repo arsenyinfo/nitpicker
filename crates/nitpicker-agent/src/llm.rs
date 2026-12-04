@@ -1536,7 +1536,7 @@ impl LLMProvider {
                     None => config,
                 };
                 Ok(Box::new(RigClient::Gemini(
-                    config.connect(ReqwestClient::default()),
+                    config.connect(default_llm_http_client()),
                 )))
             }
             LLMProvider::OpenAi {
@@ -1561,14 +1561,15 @@ impl LLMProvider {
                 let key_env = api_key_env.as_deref().unwrap_or("OPENCODE_API_KEY");
                 let key = std::env::var(key_env)
                     .or_else(|_| missing_or_local(key_env, base_url.as_deref()))?;
-                let http = reqwest::Client::builder()
-                    .user_agent(concat!("nitpicker-agent/", env!("CARGO_PKG_VERSION")))
-                    .build()?;
+                let http = llm_http_client(
+                    reqwest::Client::builder()
+                        .user_agent(concat!("nitpicker-agent/", env!("CARGO_PKG_VERSION"))),
+                )?;
                 Ok(Box::new(OpenCodeClient {
                     service: *service,
                     key: key.into(),
                     base_url: base_url.clone(),
-                    http: ReqwestClient::from(http),
+                    http,
                 }))
             }
         }
@@ -1636,6 +1637,45 @@ pub(crate) enum RigClient {
     OpenRouter(openai::OpenAI),
 }
 
+/// Give up establishing a connection to a model API after this long.
+const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Abort a completion after this long without a byte from the model API. Completions are not
+/// streamed, so the reply arrives in one piece when generation ends: this bounds a whole turn,
+/// well above the longest healthy one. Neither rig's shared client nor `reqwest::Client::new()`
+/// sets a timeout, so without it a request the server accepted but never answers holds its
+/// reviewer until the review deadline. A timeout is a transient transport failure, which the
+/// retry policy sends again.
+const LLM_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A model API client built from `builder`, with the timeouts above.
+fn llm_http_client(builder: reqwest::ClientBuilder) -> Result<ReqwestClient> {
+    llm_http_client_with(builder, LLM_READ_TIMEOUT)
+}
+
+fn llm_http_client_with(
+    builder: reqwest::ClientBuilder,
+    read_timeout: Duration,
+) -> Result<ReqwestClient> {
+    let client = builder
+        .connect_timeout(LLM_CONNECT_TIMEOUT)
+        .read_timeout(read_timeout)
+        .build()
+        .wrap_err("building the model API HTTP client")?;
+    Ok(ReqwestClient::from(client))
+}
+
+/// The shared timed client for providers that need no headers of their own. If reqwest cannot
+/// build one, rig's shared client takes over and reports the build error on every send.
+fn default_llm_http_client() -> ReqwestClient {
+    static SHARED: std::sync::LazyLock<Option<ReqwestClient>> = std::sync::LazyLock::new(|| {
+        llm_http_client(reqwest::Client::builder())
+            .inspect_err(|error| warn!("model API client has no timeouts: {error:#}"))
+            .ok()
+    });
+    SHARED.clone().unwrap_or_default()
+}
+
 impl RigClient {
     pub(crate) fn openai(key: impl Into<rig_core::wire::Secret>, base_url: Option<&str>) -> Self {
         let config = openai::OpenAIConfig::new(key).with_route(openai::wire::Route::Chat);
@@ -1643,15 +1683,14 @@ impl RigClient {
             Some(url) => config.with_base_url(url),
             None => config,
         };
-        Self::OpenAi(config.connect(ReqwestClient::default()))
+        Self::OpenAi(config.connect(default_llm_http_client()))
     }
 
     pub(crate) fn openrouter(key: &str) -> Result<Self> {
         let config = openai::OpenAIConfig::with_key(&openai::wire::OPENROUTER, key);
-        let http = reqwest::Client::builder()
-            .default_headers(openrouter_headers()?)
-            .build()?;
-        Ok(Self::OpenRouter(config.connect(ReqwestClient::from(http))))
+        let http =
+            llm_http_client(reqwest::Client::builder().default_headers(openrouter_headers()?))?;
+        Ok(Self::OpenRouter(config.connect(http)))
     }
 }
 
@@ -1670,7 +1709,7 @@ impl LLMClient for RigClient {
                     }
                     false => wire.with_tool_input_streaming(anthropic::ToolInputStreaming::Off),
                 };
-                rig_core::Model::new(wire, ReqwestClient::default()).call(request).await
+                rig_core::Model::new(wire, default_llm_http_client()).call(request).await
             }
             Self::Gemini(client) => client.completion(&model_name).call(request).await,
             Self::OpenAi(client) => client.completion(&model_name).call(request).await,
@@ -1710,7 +1749,7 @@ pub fn create_gemini_client_with_proxy(
     let client = RigClient::Gemini(
         gemini::GeminiConfig::new(api_key)
             .with_base_url(proxy_url)
-            .connect(ReqwestClient::default()),
+            .connect(default_llm_http_client()),
     );
     Ok(client.with_retry().into_arc())
 }
@@ -1845,6 +1884,44 @@ mod tests {
             serde_json::from_slice::<Value>(&request[header_end..header_end + content_length])
                 .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_completion_times_out_as_a_retryable_transport_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Accept the request and hold the connection open without ever answering.
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = socket.read(&mut request).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(socket);
+        });
+
+        let http =
+            llm_http_client_with(reqwest::Client::builder(), Duration::from_millis(200)).unwrap();
+        let client = RigClient::OpenAi(
+            openai::OpenAIConfig::new("test-key")
+                .with_route(openai::wire::Route::Chat)
+                .with_base_url(format!("http://{address}"))
+                .connect(http),
+        );
+
+        let started = Instant::now();
+        let error = LLMClient::completion(&client, test_completion())
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the completion waited {:?} instead of timing out",
+            started.elapsed()
+        );
+        assert_eq!(
+            classify_provider_failure(&error),
+            ProviderFailureClass::Transport
+        );
+        server.abort();
     }
 
     #[tokio::test]
