@@ -7,6 +7,7 @@ use tracing::{debug, error, warn};
 
 const DEFAULT_MAX_ATTEMPTS: u32 = 4;
 const MODEL_CAPACITY_COOLDOWN_MS: u64 = 8000;
+const MAX_RETRY_AFTER_MS: u64 = 60_000;
 
 /// Per-request retry state keyed by (url, project, model).
 #[derive(Clone)]
@@ -233,11 +234,8 @@ fn resolve_retry_delay_ms(
     quota_context: Option<&QuotaContext>,
 ) -> u64 {
     // 1. Check Retry-After header
-    if let Some(header) = response.headers().get("retry-after")
-        && let Ok(text) = header.to_str()
-        && let Ok(seconds) = text.parse::<u64>()
-    {
-        return seconds * 1000;
+    if let Some(delay) = retry_after_ms(response.headers()) {
+        return delay;
     }
 
     // 2. Check quota context delay
@@ -249,17 +247,22 @@ fn resolve_retry_delay_ms(
     get_exponential_delay_with_jitter(attempt)
 }
 
+/// Server-supplied seconds, capped: an untrusted header must not stall the proxy or overflow.
+fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|seconds| seconds.saturating_mul(1000).min(MAX_RETRY_AFTER_MS))
+}
+
 /// Classify from headers + status when we can't consume the response body.
 /// Uses Retry-After header as a fallback for delay.
 pub fn classify_quota_response_from_status(
     headers: &reqwest::header::HeaderMap,
 ) -> Result<QuotaContext> {
     // Try to extract retry delay from Retry-After header
-    let retry_delay_ms = headers
-        .get("retry-after")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|s| s * 1000);
+    let retry_delay_ms = retry_after_ms(headers);
 
     // Without body we can't classify precisely, so we treat 429 as retryable
     // with the Retry-After delay or a default.
@@ -277,5 +280,27 @@ fn short_key(key: &str) -> String {
         format!("{}...", truncated)
     } else {
         truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(retry_after: &str) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", retry_after.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn retry_after_is_converted_and_capped() {
+        assert_eq!(retry_after_ms(&headers("3")), Some(3_000));
+        assert_eq!(retry_after_ms(&headers("86400")), Some(MAX_RETRY_AFTER_MS));
+        assert_eq!(
+            retry_after_ms(&headers(&u64::MAX.to_string())),
+            Some(MAX_RETRY_AFTER_MS)
+        );
+        assert_eq!(retry_after_ms(&headers("soon")), None);
     }
 }

@@ -66,11 +66,17 @@ fn flatten_line_links(line: &str) -> String {
 /// Length of the code span opening `s`, or of the bare backtick run when it never closes.
 fn code_span_len(s: &str) -> usize {
     let ticks = s.len() - s.trim_start_matches('`').len();
-    let fence = &s[..ticks];
-    match s[ticks..].find(fence) {
-        Some(end) => ticks + end + ticks,
-        None => ticks,
+    let body = &s[ticks..];
+    let mut pos = 0;
+    while let Some(found) = body[pos..].find('`') {
+        let start = pos + found;
+        let run = body[start..].len() - body[start..].trim_start_matches('`').len();
+        match run == ticks {
+            true => return ticks + start + run,
+            false => pos = start + run,
+        }
     }
+    ticks
 }
 
 /// `[label](url)` at the start of `s` → (label, url, consumed bytes).
@@ -322,6 +328,12 @@ mod tests {
     fn flatten_links_leaves_code_images_and_non_links_alone() {
         let untouched = "`[a](b)` ![img](p.png) [not a link] arr[0](x y)\n```\n[a](a)\n```";
         assert_eq!(flatten_links(untouched), untouched);
+    }
+
+    #[test]
+    fn code_span_closes_only_on_a_run_of_equal_length() {
+        assert_eq!(flatten_links("``a``` [l](u) `"), "``a``` l (u) `");
+        assert_eq!(flatten_links("``a`[x](y)`` [l](u)"), "``a`[x](y)`` l (u)");
     }
 
     use super::*;
