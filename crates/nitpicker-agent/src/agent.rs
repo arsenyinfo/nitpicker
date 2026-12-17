@@ -1,6 +1,6 @@
 use crate::compact::{CompactionOutcome, compact_history};
 use crate::llm::{
-    Completion, ConversationUsageWindow, FinishReason, LLMClientDyn, TokenUsage,
+    CacheBreakpoints, Completion, ConversationUsageWindow, FinishReason, LLMClientDyn, TokenUsage,
     throttled_completion,
 };
 use crate::prompts::subagent_system_prompt;
@@ -107,6 +107,9 @@ pub struct AgentConfig {
     pub progress: Option<Arc<dyn Fn(AgentProgress) + Send + Sync>>,
     pub project_context: Option<String>,
     pub session_writer: Option<SessionWriter>,
+    /// Breakpoints on this agent's turns (and its subagents'). Compaction calls send none: their
+    /// system prompt differs from the agent's, so no marked prefix would ever be read back.
+    pub cache_breakpoints: CacheBreakpoints,
 }
 
 enum Compaction {
@@ -568,6 +571,7 @@ async fn run_agent_inner(
             max_tokens: config.max_tokens,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: config.cache_breakpoints,
         };
 
         // throttled so this call counts against the global in-flight cap; the permit is released
@@ -1008,6 +1012,7 @@ fn prepare_subagent(
         subagent_counter: Arc::clone(&parent_config.subagent_counter),
         llm_semaphore: Arc::clone(&parent_config.llm_semaphore),
         progress: None,
+        cache_breakpoints: parent_config.cache_breakpoints,
         project_context: parent_config.project_context.clone(),
         session_writer: parent_config.session_writer.clone(),
     };
@@ -1592,6 +1597,7 @@ mod tests {
             progress: None,
             project_context: None,
             session_writer: None,
+            cache_breakpoints: Default::default(),
         }
     }
 
@@ -1898,6 +1904,7 @@ mod tests {
                 progress: None,
                 project_context: None,
                 session_writer: None,
+                cache_breakpoints: Default::default(),
             }
         }
 

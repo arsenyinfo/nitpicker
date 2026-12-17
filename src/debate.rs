@@ -199,6 +199,7 @@ async fn run_debate_turn(request: DebateTurnRequest<'_>) -> DebateTurnResult {
         progress: request.progress,
         project_context: request.project_context,
         session_writer: request.session_writer,
+        cache_breakpoints: Default::default(),
     };
 
     let outcome = run_agent(
@@ -735,6 +736,7 @@ async fn run_debate_inner(
         max_tokens: Some(config.aggregator_max_tokens()),
         additional_params: None,
         reasoning: None,
+        cache_breakpoints: Default::default(),
     };
     let pb = make_spinner(&mp);
     pb.set_prefix(colored_role_stderr("Meta-review"));

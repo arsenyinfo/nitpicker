@@ -47,7 +47,7 @@ use agent::{
     AgentConfig, AgentDepth, AgentProgress, AgentResult, MAX_CONCURRENT_LLM_CALLS, run_agent,
 };
 use config::DEFAULT_MAX_TURNS;
-use llm::{LLMClient, LLMClientDyn, LLMProvider, WithRetryExt};
+use llm::{CacheBreakpoints, LLMClient, LLMClientDyn, LLMProvider, WithRetryExt};
 use tools::Tool;
 
 /// Curated entrypoints for driving a file-reading agent with subagents.
@@ -112,6 +112,7 @@ impl AgentBuilder {
             progress: None,
             project_context: None,
             session_writer: None,
+            cache_breakpoints: CacheBreakpoints::None,
         };
         Self { config }
     }
@@ -152,6 +153,13 @@ impl AgentBuilder {
     /// (`Semaphore::new(MAX_CONCURRENT_LLM_CALLS)`), to cap aggregate in-flight LLM calls.
     pub fn llm_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
         self.config.llm_semaphore = semaphore;
+        self
+    }
+
+    /// Mark the system prompt and each turn's last message as prompt-cache breakpoints, for
+    /// OpenRouter upstreams that cache only behind explicit markers (default: none).
+    pub fn cache_breakpoints(mut self, breakpoints: CacheBreakpoints) -> Self {
+        self.config.cache_breakpoints = breakpoints;
         self
     }
 

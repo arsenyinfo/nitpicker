@@ -1,5 +1,7 @@
 use crate::config::{Config, ProviderType};
-use crate::llm::{Completion, LLMClient, provider_error_has_code, provider_http_status};
+use crate::llm::{
+    CacheBreakpoints, Completion, LLMClient, provider_error_has_code, provider_http_status,
+};
 use chrono::{Duration, Utc};
 use eyre::Result;
 use rig_core::completion::{Message, ToolDefinition};
@@ -327,6 +329,7 @@ async fn smoke_test_call(
         max_tokens: Some(32),
         additional_params: None,
         reasoning: None,
+        cache_breakpoints: CacheBreakpoints::None,
     };
 
     let result = tokio::time::timeout(

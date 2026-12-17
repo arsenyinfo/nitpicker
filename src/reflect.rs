@@ -604,6 +604,7 @@ async fn analyze_session(
         max_tokens: Some(1536),
         additional_params: None,
         reasoning: None,
+        cache_breakpoints: Default::default(),
     };
     Ok(throttled_completion(&semaphore, &client, completion)
         .await?
@@ -649,6 +650,7 @@ async fn synthesize(
         progress: None,
         project_context: None,
         session_writer: None,
+        cache_breakpoints: Default::default(),
     };
 
     let result = run_agent(config, &body, &tools_map, repo).await?;
