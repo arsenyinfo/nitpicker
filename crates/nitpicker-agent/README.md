@@ -50,6 +50,11 @@ See `examples/file_agent.rs` for a runnable version.
 - **Clients:** `client_from_env(LLMProvider::…)` for Anthropic / OpenAI / Gemini / OpenRouter / OpenCode
   via env-var API keys, or build any `Arc<dyn LLMClientDyn>` yourself. Config-file-driven
   construction is available via the `config` and `provider` modules.
+- **Prompt-cache breakpoints (OpenRouter):** `Completion::cache_breakpoints` /
+  `AgentBuilder::cache_breakpoints` take `CacheBreakpoints::{None, System, SystemAndLast}` and
+  write `cache_control` onto the system message and/or the last message's last text block.
+  `System` suits one-shot calls with stable instructions and a unique input; `SystemAndLast`
+  suits agent loops. Default `None` sends no per-message markers. Compaction never marks.
 
 ## Features
 
@@ -58,6 +63,10 @@ See `examples/file_agent.rs` for a runnable version.
   server itself lives in the `nitpicker` binary).
 
 ## Breaking changes
+
+**0.8.0**
+- Added `cache_breakpoints: CacheBreakpoints` to `Completion` and `AgentConfig` — source-breaking
+  for struct literals (add `cache_breakpoints: CacheBreakpoints::None`, or `Default::default()`).
 
 **0.6.0**
 - Requires Rust 1.97.1 and uses Rig 0.46 message and tool types. `CompletionResponse::choice`

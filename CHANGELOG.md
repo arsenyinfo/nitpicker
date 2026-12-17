@@ -6,6 +6,18 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.11.6] - 2026-12-17
+
+`nitpicker-agent` 0.8.0
+
+### Added
+
+- `nitpicker-agent`: `CacheBreakpoints::{None, System, SystemAndLast}` on `Completion` and
+  `AgentConfig` (`AgentBuilder::cache_breakpoints`) puts explicit `cache_control` markers on the
+  system message and/or the last message of OpenRouter requests, so one-shot callers can cache
+  their stable instructions instead of a unique input. Default `None` keeps today's request
+  body; compaction never marks. Breaking for struct literals.
+
 ## [0.11.5] - 2026-12-04
 
 ### Added

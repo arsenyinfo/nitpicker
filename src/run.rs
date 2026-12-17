@@ -305,6 +305,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         }
     }
 

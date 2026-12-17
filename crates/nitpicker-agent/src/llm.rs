@@ -43,6 +43,25 @@ pub struct Completion {
     pub additional_params: Option<Value>,
     #[serde(default)]
     pub reasoning: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub cache_breakpoints: CacheBreakpoints,
+}
+
+/// Which messages carry an explicit prompt-cache breakpoint. Only the OpenRouter client writes
+/// them, as `cache_control` on the marked message's last content block, the form its Anthropic
+/// and Gemini upstreams cache on; upstreams that cache prefixes by themselves ignore it.
+/// First-party Anthropic places its own breakpoints, and other clients send no markers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheBreakpoints {
+    /// No per-message markers; `additional_params` alone decides.
+    #[default]
+    None,
+    /// The system message: one-shot calls whose instructions repeat but whose input does not.
+    System,
+    /// The system message and the last message: an agent loop, whose next turn extends this
+    /// one's prefix.
+    SystemAndLast,
 }
 
 /// Per-model reasoning setting, mapped to Rig's portable `GenerationOptions::reasoning`. A wire or
@@ -97,6 +116,11 @@ impl Completion {
 
     pub fn additional_params(mut self, additional_params: Value) -> Self {
         self.additional_params = Some(additional_params);
+        self
+    }
+
+    pub fn cache_breakpoints(mut self, cache_breakpoints: CacheBreakpoints) -> Self {
+        self.cache_breakpoints = cache_breakpoints;
         self
     }
 }
@@ -1634,7 +1658,7 @@ pub(crate) enum RigClient {
     Anthropic(anthropic::AnthropicConfig, bool),
     Gemini(gemini::Gemini),
     OpenAi(openai::OpenAI),
-    OpenRouter(openai::OpenAI),
+    OpenRouter(openai::OpenAIConfig, ReqwestClient),
 }
 
 /// Give up establishing a connection to a model API after this long.
@@ -1690,13 +1714,15 @@ impl RigClient {
         let config = openai::OpenAIConfig::with_key(&openai::wire::OPENROUTER, key);
         let http =
             llm_http_client(reqwest::Client::builder().default_headers(openrouter_headers()?))?;
-        Ok(Self::OpenRouter(config.connect(http)))
+        Ok(Self::OpenRouter(config, http))
     }
 }
 
 impl LLMClient for RigClient {
     async fn completion(&self, completion: Completion) -> Result<CompletionResponse> {
         let model_name = completion.model.clone();
+        // Read before the conversion: rig's request has no slot for it.
+        let breakpoints = completion.cache_breakpoints;
         let mut request = CompletionRequest::from(completion);
         let response = match self {
             Self::Anthropic(config, caching) => {
@@ -1713,8 +1739,12 @@ impl LLMClient for RigClient {
             }
             Self::Gemini(client) => client.completion(&model_name).call(request).await,
             Self::OpenAi(client) => client.completion(&model_name).call(request).await,
-            Self::OpenRouter(client) => {
-                let model = client.completion(&model_name);
+            Self::OpenRouter(config, http) => {
+                let wire = CacheMarkedChat {
+                    chat: config.chat(&model_name),
+                    breakpoints,
+                };
+                let model = rig_core::Model::new(wire, http.clone());
                 match model.call(request.clone()).await {
             Err(err) if is_foreign_thought_signature_rejection(&err) => {
                 match without_reasoning(request) {
@@ -1735,6 +1765,102 @@ impl LLMClient for RigClient {
         .map_err(eyre::Report::new)
         .wrap_err_with(|| format!("completion failed for model '{model_name}'"))?;
         Ok(CompletionResponse::from_rig(response, model_name))
+    }
+}
+
+/// OpenRouter's chat wire, with `cache_control` written onto the messages `breakpoints` names.
+/// Rig's own OpenRouter cache option is the top-level marker, which Anthropic puts on the last
+/// cacheable block; a per-message marker needs the encoded body, so this rewrites it after the
+/// chat wire is done and leaves everything else to that wire.
+#[derive(Clone)]
+struct CacheMarkedChat {
+    chat: openai::wire::Chat,
+    breakpoints: CacheBreakpoints,
+}
+
+impl rig_core::wire::Wire for CacheMarkedChat {
+    type Op = <openai::wire::Chat as rig_core::wire::Wire>::Op;
+    type Payload = rig_core::wire::Encoded;
+    type Frame = <openai::wire::Chat as rig_core::wire::Wire>::Frame;
+    type Event = <openai::wire::Chat as rig_core::wire::Wire>::Event;
+    type Decoder<'id> = <openai::wire::Chat as rig_core::wire::Wire>::Decoder<'id>;
+    type Reassembler = <openai::wire::Chat as rig_core::wire::Wire>::Reassembler;
+
+    fn describe(&self) -> rig_core::wire::Descriptor<'_> {
+        self.chat.describe()
+    }
+
+    fn encode(
+        &self,
+        request: rig_core::wire::Request<Self>,
+        mode: rig_core::wire::Mode,
+    ) -> std::result::Result<rig_core::wire::Encoded, rig_core::error::EncodeError> {
+        let mut encoded = self.chat.encode(request, mode)?;
+        if self.breakpoints == CacheBreakpoints::None {
+            return Ok(encoded);
+        }
+        let rig_core::wire::Body::Bytes(bytes) = encoded.request.body() else {
+            return Ok(encoded);
+        };
+        let mut body: Value =
+            serde_json::from_slice(bytes).map_err(rig_core::error::EncodeError::request)?;
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            mark_cache_breakpoints(messages, self.breakpoints);
+        }
+        *encoded.request.body_mut() = rig_core::wire::Body::Bytes(
+            serde_json::to_vec(&body).map_err(rig_core::error::EncodeError::request)?,
+        );
+        Ok(encoded)
+    }
+
+    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+        self.chat.decoder()
+    }
+
+    fn reassembler(&self) -> Self::Reassembler {
+        self.chat.reassembler()
+    }
+}
+
+fn mark_cache_breakpoints(messages: &mut [Value], breakpoints: CacheBreakpoints) {
+    let marks_last = match breakpoints {
+        CacheBreakpoints::None => return,
+        CacheBreakpoints::System => false,
+        CacheBreakpoints::SystemAndLast => true,
+    };
+    if let Some(system) = messages
+        .first_mut()
+        .filter(|message| matches!(message["role"].as_str(), Some("system" | "developer")))
+    {
+        mark_message(system);
+    }
+    // With no conversation after it, the system message is already the last one.
+    if marks_last
+        && messages.len() > 1
+        && let Some(last) = messages.last_mut()
+    {
+        mark_message(last);
+    }
+}
+
+/// Marks the message's last text block, turning plain string content into one block. A message
+/// without text (an assistant turn of tool calls only) stays unmarked.
+fn mark_message(message: &mut Value) {
+    let marker = serde_json::json!({"type": "ephemeral"});
+    match message.get_mut("content") {
+        Some(Value::String(text)) if !text.is_empty() => {
+            let text = std::mem::take(text);
+            message["content"] =
+                serde_json::json!([{"type": "text", "text": text, "cache_control": marker}]);
+        }
+        Some(Value::Array(parts)) => {
+            if let Some(part) = parts.iter_mut().rev().find(|part| {
+                part["type"] == "text" && part["text"].as_str().is_some_and(|t| !t.is_empty())
+            }) {
+                part["cache_control"] = marker;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1842,6 +1968,7 @@ mod tests {
             max_tokens: Some(999),
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         }
     }
 
@@ -1978,6 +2105,122 @@ mod tests {
         assert_eq!(
             body["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
             "ephemeral"
+        );
+    }
+
+    fn openrouter_at(base_url: &str) -> RigClient {
+        RigClient::OpenRouter(
+            openai::OpenAIConfig::with_key(&openai::wire::OPENROUTER, "test-key")
+                .with_base_url(base_url),
+            default_llm_http_client(),
+        )
+    }
+
+    fn chat_reply() -> Value {
+        json!({
+            "id": "chatcmpl_1", "created": 1, "object": "chat.completion", "model": "anthropic/test",
+            "choices": [{
+                "index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+        })
+    }
+
+    fn marked_text(text: &str) -> Value {
+        json!([{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}])
+    }
+
+    async fn openrouter_body(breakpoints: CacheBreakpoints) -> Value {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { exchange_http(&listener, chat_reply()).await.1 });
+        let completion = test_completion().cache_breakpoints(breakpoints);
+        LLMClient::completion(&openrouter_at(&base_url), completion)
+            .await
+            .unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn openrouter_system_breakpoint_marks_only_the_system_message() {
+        let body = openrouter_body(CacheBreakpoints::System).await;
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": marked_text("system")},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "prior work"},
+                    {"type": "text", "text": "continue"},
+                ]},
+            ])
+        );
+        assert_eq!(body.get("cache_control"), None);
+    }
+
+    #[tokio::test]
+    async fn openrouter_without_breakpoints_sends_plain_messages() {
+        let body = openrouter_body(CacheBreakpoints::None).await;
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": [{"type": "text", "text": "system"}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "prior work"},
+                    {"type": "text", "text": "continue"},
+                ]},
+            ])
+        );
+        assert_eq!(body.get("cache_control"), None);
+    }
+
+    /// An agent turn whose prompt is a tool result: the result is the last message, so it and
+    /// the system message carry the markers and the turn between them carries none.
+    #[tokio::test]
+    async fn openrouter_agent_loop_marks_the_system_and_the_last_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            exchange_http(&listener, json!({
+                "id": "chatcmpl_tool", "created": 1, "object": "chat.completion", "model": "anthropic/test",
+                "choices": [{
+                    "index": 0, "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"fixture.txt\"}"}
+                    }]}
+                }],
+            }))
+            .await;
+            exchange_http(&listener, chat_reply()).await.1
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fixture.txt"), "cobalt").unwrap();
+        let client = openrouter_at(&base_url).into_arc();
+        let answer = crate::AgentBuilder::new("test", "anthropic/test", "system", client)
+            .max_turns(3)
+            .cache_breakpoints(CacheBreakpoints::SystemAndLast)
+            .run("read the fixture", &crate::tools::all_tools(), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(answer.text, "ok");
+
+        let body = server.await.unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let marked: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                message["content"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| part.get("cache_control").is_some())
+                })
+            })
+            .collect();
+        assert_eq!(marked, [true, false, false, true], "{body:#}");
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["content"][0]["type"], "text");
+        assert_eq!(
+            messages[3]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
         );
     }
 
@@ -2872,6 +3115,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         }
         .into();
         assert!(without_reasoning(request).is_none());
@@ -2898,6 +3142,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         }
         .into();
         let kept: Vec<Message> = without_reasoning(request)
@@ -2927,6 +3172,7 @@ mod tests {
             max_tokens,
             additional_params,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         }
     }
 

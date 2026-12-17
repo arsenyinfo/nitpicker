@@ -615,6 +615,7 @@ mod tests {
             max_tokens: Some(4096),
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         };
         let json = build_body_value(&completion).unwrap();
         assert!(json.get("instructions").is_none());
@@ -658,6 +659,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         };
         assert!(build_body_value(&completion).is_err());
     }
@@ -682,6 +684,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         };
         let mut later_turn = first.clone();
         later_turn.history = vec![
@@ -712,6 +715,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: Some(crate::llm::ReasoningEffort::Xhigh),
+            cache_breakpoints: Default::default(),
         };
         let json = build_body_value(&completion).unwrap();
         assert_eq!(json["reasoning"]["effort"], "xhigh");
@@ -729,6 +733,7 @@ mod tests {
             max_tokens: None,
             additional_params: Some(json!({ "reasoning": { "effort": "low" } })),
             reasoning: None,
+            cache_breakpoints: Default::default(),
         };
         let json = build_body_value(&completion).unwrap();
         assert_eq!(json.get("store"), Some(&Value::Bool(false)));
@@ -747,6 +752,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         };
 
         let body = build_body_value(&completion).unwrap();
@@ -790,6 +796,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         };
 
         let body = build_body_value(&completion).unwrap();

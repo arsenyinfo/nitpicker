@@ -348,6 +348,7 @@ async fn run_review_inner(
                 max_tokens: Some(config.aggregator_max_tokens()),
                 additional_params: None,
                 reasoning: None,
+                cache_breakpoints: Default::default(),
             },
             role: "aggregator",
             failure_context: presets.map(|presets| {
@@ -644,6 +645,7 @@ fn build_agent_config(
         progress: None,
         project_context: None,
         session_writer,
+        cache_breakpoints: Default::default(),
     }
 }
 

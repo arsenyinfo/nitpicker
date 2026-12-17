@@ -663,6 +663,7 @@ mod tests {
             max_tokens: None,
             additional_params: None,
             reasoning: None,
+            cache_breakpoints: Default::default(),
         };
         let wire = grok_wire(&completion.model, "unused");
         let encoded = wire

@@ -1,4 +1,7 @@
-use crate::llm::{Completion, CompletionResponse, LLMClientDyn, TokenUsage, throttled_completion};
+use crate::llm::{
+    CacheBreakpoints, Completion, CompletionResponse, LLMClientDyn, TokenUsage,
+    throttled_completion,
+};
 use eyre::Result;
 use rig_core::completion::message::{ToolChoice, ToolResultContent, UserContent};
 use rig_core::completion::{AssistantContent, Message};
@@ -242,6 +245,7 @@ fn compaction_completion(
         max_tokens: model.max_tokens,
         additional_params: None,
         reasoning: None,
+        cache_breakpoints: CacheBreakpoints::None,
     }
 }
 
