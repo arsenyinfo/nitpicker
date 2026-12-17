@@ -48,9 +48,10 @@ pub struct Completion {
 }
 
 /// Which messages carry an explicit prompt-cache breakpoint. Only the OpenRouter client writes
-/// them, as `cache_control` on the marked message's last content block, the form its Anthropic
-/// and Gemini upstreams cache on; upstreams that cache prefixes by themselves ignore it.
-/// First-party Anthropic places its own breakpoints, and other clients send no markers.
+/// them, as `cache_control` on the marked message's last text block: the form OpenRouter documents
+/// for its Anthropic and Gemini upstreams. It is sent whatever the upstream; one that caches
+/// prefixes by itself needs none. First-party Anthropic places its own breakpoints, and other
+/// clients send no markers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheBreakpoints {
@@ -1834,11 +1835,7 @@ fn mark_cache_breakpoints(messages: &mut [Value], breakpoints: CacheBreakpoints)
     {
         mark_message(system);
     }
-    // With no conversation after it, the system message is already the last one.
-    if marks_last
-        && messages.len() > 1
-        && let Some(last) = messages.last_mut()
-    {
+    if marks_last && let Some(last) = messages.last_mut() {
         mark_message(last);
     }
 }
