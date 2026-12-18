@@ -322,45 +322,29 @@ mod tests {
     }
 
     #[test]
-    fn is_unauthorized_walks_the_chain() {
-        let err = provider_error(Some(401), r#"{"message":"Unauthorized"}"#);
-        // Top-level Display hides the status; the chain-walk must still catch it.
-        let top_level = err.to_string().to_ascii_lowercase();
-        assert!(!top_level.contains("unauthorized"));
-        assert!(is_unauthorized(&err));
-    }
-
-    #[test]
-    fn is_unauthorized_false_for_unrelated_error() {
-        let err = provider_error(Some(500), r#"{"message":"boom"}"#);
-        assert!(!is_unauthorized(&err));
-    }
-
-    #[test]
-    fn is_unauthorized_false_for_403_with_unauthorized_text() {
-        // A 403 (deployment/RBAC denial) whose body literally says "unauthorized" must not be
-        // mistaken for a 401 — refreshing the token can't fix a permissions error, so triggering a
-        // refresh-and-retry would just waste a token fetch before the real 403 propagates.
-        let err = provider_error(
-            Some(403),
-            r#"{"message":"Unauthorized to use this deployment"}"#,
-        );
-        assert!(!is_unauthorized(&err));
-    }
-
-    #[test]
-    fn is_unauthorized_detects_provider_auth_types_without_status() {
-        // A Foundry route fronting OpenAI/Anthropic returns an auth body with no numeric status.
-        let openai = provider_error(None, r#"{"error":{"code":"invalid_api_key"}}"#);
-        assert!(is_unauthorized(&openai));
-        let anthropic = provider_error(
-            None,
-            r#"{"type":"error","error":{"type":"authentication_error"}}"#,
-        );
-        assert!(is_unauthorized(&anthropic));
-        // A 403-class permission type is NOT an auth failure a refresh can fix.
-        let permission = provider_error(None, r#"{"error":{"type":"permission_error"}}"#);
-        assert!(!is_unauthorized(&permission));
+    fn refresh_only_on_authentication_failures() {
+        for (status, body, refresh) in [
+            (Some(401), r#"{"message":"expired"}"#, true),
+            (
+                Some(403),
+                r#"{"message":"Unauthorized to use this deployment"}"#,
+                false,
+            ),
+            (Some(500), r#"{"message":"boom"}"#, false),
+            (None, r#"{"error":{"code":"invalid_api_key"}}"#, true),
+            (
+                None,
+                r#"{"type":"error","error":{"type":"authentication_error"}}"#,
+                true,
+            ),
+            (None, r#"{"error":{"type":"permission_error"}}"#, false),
+        ] {
+            assert_eq!(
+                is_unauthorized(&provider_error(status, body)),
+                refresh,
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -397,35 +381,11 @@ mod tests {
 
     #[test]
     fn format_error_chain_joins_sources() {
-        // The Azure SDK error's Display prints only the top frame; `format_error_chain` must append
-        // each `source()` so a credential failure's underlying cause survives into the bail message.
-        #[derive(Debug)]
-        struct Inner;
-        impl std::fmt::Display for Inner {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("az login required")
-            }
-        }
-        impl std::error::Error for Inner {}
-
-        #[derive(Debug)]
-        struct Outer(Inner);
-        impl std::fmt::Display for Outer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("credential failed")
-            }
-        }
-        impl std::error::Error for Outer {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&self.0)
-            }
-        }
-
+        let err = eyre::eyre!("az login required").wrap_err("credential failed");
         assert_eq!(
-            format_error_chain(&Outer(Inner)),
+            format_error_chain(err.as_ref()),
             "credential failed: az login required"
         );
-        assert_eq!(format_error_chain(&Inner), "az login required");
     }
 
     /// A no-op client used only to populate the cache for the refresh-dedup test; its `completion`

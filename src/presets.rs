@@ -162,64 +162,24 @@ fn available_names(config: &Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nitpicker_agent::config::{
-        AggregatorConfig, DefaultsConfig, PresetConfig, ProviderType, ReviewerConfig,
-    };
-    use std::collections::BTreeMap;
+    use nitpicker_agent::config::PresetConfig;
 
-    fn config(defaults_presets: Option<Vec<&str>>, project: &[(&str, &str)]) -> Config {
-        let presets = match project.is_empty() {
-            true => None,
-            false => Some(
-                project
-                    .iter()
-                    .map(|(name, prompt)| {
-                        (
-                            name.to_string(),
-                            PresetConfig {
-                                prompt: prompt.to_string(),
-                            },
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>(),
-            ),
-        };
-        Config {
-            defaults: defaults_presets.map(|names| DefaultsConfig {
-                debate: None,
-                alloy: None,
-                fallback: None,
-                max_turns: None,
-                compact_threshold: None,
-                log_trajectories: None,
-                presets: Some(names.iter().map(|n| n.to_string()).collect()),
-            }),
-            aggregator: AggregatorConfig {
-                model: "m".to_string(),
-                provider: ProviderType::OpenAi,
-                base_url: None,
-                api_key_env: None,
-                max_tokens: None,
-                auth: Some("codex".to_string()),
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
-            },
-            reviewer: vec![ReviewerConfig {
-                name: "r".to_string(),
-                model: "m".to_string(),
-                provider: ProviderType::OpenAi,
-                base_url: None,
-                api_key_env: None,
-                max_tokens: None,
-                compact_threshold: None,
-                auth: Some("codex".to_string()),
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
-            }],
-            presets,
+    fn config(defaults: Option<Vec<&str>>, project: &[(&str, &str)]) -> Config {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "defaults": defaults.map(|names| serde_json::json!({"presets": names})),
+            "aggregator": {"provider": "openai"},
+            "reviewer": [{"provider": "openai"}],
+        }))
+        .unwrap();
+        for &(name, prompt) in project {
+            cfg.presets.get_or_insert_default().insert(
+                name.into(),
+                PresetConfig {
+                    prompt: prompt.into(),
+                },
+            );
         }
+        cfg
     }
 
     fn names(presets: &[ReviewPreset]) -> Vec<&str> {
@@ -312,9 +272,27 @@ mod tests {
     /// A same-named `[presets.<name>]` table replaces the built-in, so projects can
     /// customize an angle without inheritance machinery.
     #[test]
-    fn project_definition_overrides_builtin() {
-        let cfg = config(None, &[("security", "only look at the auth layer")]);
-        let resolved = resolve(&cli(&["security"]), &cfg).expect("resolves");
+    fn configured_defaults_resolve_project_overrides_before_builtins() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [defaults]
+            presets = ["security", "tone"]
+            [aggregator]
+            provider = "openai"
+            model = "m"
+            auth = "codex"
+            [[reviewer]]
+            provider = "openai"
+            model = "m"
+            auth = "codex"
+            [presets.security]
+            prompt = "only look at the auth layer"
+        "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let resolved = resolve(&[], &cfg).unwrap();
+        assert_eq!(names(&resolved), ["security", "tone"]);
         assert_eq!(resolved[0].prompt, "only look at the auth layer");
     }
 
