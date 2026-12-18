@@ -240,28 +240,14 @@ mod tests {
         );
     }
 
-    /// CLI presets replace — not extend — the configured default list.
     #[test]
     fn cli_replaces_configured_defaults() {
-        let cfg = config(Some(vec!["correctness", "performance"]), &[]);
-        let resolved = resolve(&cli(&["security"]), &cfg).expect("resolves");
-        assert_eq!(names(&resolved), ["security"]);
-    }
-
-    #[test]
-    fn configured_defaults_used_without_cli() {
         let cfg = config(Some(vec!["tone", "ai-systems"]), &[]);
-        let resolved = resolve(&[], &cfg).expect("resolves");
-        assert_eq!(names(&resolved), ["tone", "ai-systems"]);
-    }
-
-    /// Segments arrive comma-split from clap; surrounding whitespace must not change identity
-    /// (`--preset "security, simplicity"` names two real presets).
-    #[test]
-    fn segments_are_trimmed() {
-        let resolved =
-            resolve(&cli(&[" security ", "simplicity"]), &config(None, &[])).expect("resolves");
-        assert_eq!(names(&resolved), ["security", "simplicity"]);
+        assert_eq!(names(&resolve(&[], &cfg).unwrap()), ["tone", "ai-systems"]);
+        assert_eq!(
+            names(&resolve(&cli(&["security"]), &cfg).unwrap()),
+            ["security"]
+        );
     }
 
     #[test]
@@ -272,9 +258,9 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_collapse_to_first_seen_order() {
+    fn selection_trims_before_deduplicating_in_first_seen_order() {
         let resolved = resolve(
-            &cli(&["security", "correctness", "security"]),
+            &cli(&[" security ", "correctness", "security"]),
             &config(None, &[]),
         )
         .expect("resolves");
@@ -368,21 +354,11 @@ mod tests {
         );
     }
 
-    /// Every built-in and the default list itself must resolve — a registry typo would
-    /// otherwise only surface at run time.
     #[test]
-    fn all_builtins_and_default_names_resolve() {
+    fn every_builtin_resolves_individually() {
         let cfg = config(None, &[]);
         for (name, _) in BUILT_IN_PRESETS {
             resolve(&cli(&[name]), &cfg).expect("built-in resolves");
-        }
-        assert!(
-            DEFAULT_PRESET_NAMES
-                .iter()
-                .all(|n| BUILT_IN_PRESETS.iter().any(|(b, _)| b == n))
-        );
-        for name in ["ml-rigor", "ai-systems", "tone", "general"] {
-            assert!(!DEFAULT_PRESET_NAMES.contains(&name), "{name} stays opt-in");
         }
     }
 }

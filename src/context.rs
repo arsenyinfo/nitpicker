@@ -240,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_files_in_order_with_contents() {
+    fn loads_external_files_in_order_with_contents() {
         let dir = tempfile::tempdir().unwrap();
         let a = write(&dir, "a.md", b"plan alpha");
         let b = write(&dir, "b.md", b"plan beta");
@@ -263,22 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_files_outside_the_repo() {
-        // the whole point of the flag: no repo-relative resolution, no sandbox check
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(&dir, "run-doc.md", b"# intent contract");
-
-        let files = load_context_files(&[path]).unwrap();
-
-        assert_eq!(files[0].contents, "# intent contract");
-    }
-
-    #[test]
-    fn empty_input_loads_nothing() {
-        assert!(load_context_files(&[]).unwrap().is_empty());
-    }
-
-    #[test]
     fn missing_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope.md");
@@ -287,19 +271,16 @@ mod tests {
     }
 
     #[test]
-    fn binary_file_is_an_error() {
+    fn rejects_non_text_context_files() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write(&dir, "blob.bin", b"head\0tail");
-
-        assert!(load_context_files(&[path]).is_err());
-    }
-
-    #[test]
-    fn invalid_utf8_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(&dir, "latin1.md", &[0xff, 0xfe, b'h', b'i']);
-
-        assert!(load_context_files(&[path]).is_err());
+        for (contents, reason) in [
+            (b"head\0tail".as_slice(), "looks binary"),
+            (b"\xff\xfehi".as_slice(), "not valid UTF-8"),
+        ] {
+            let path = write(&dir, "context.md", contents);
+            let err = load_context_files(&[path]).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err:#}");
+        }
     }
 
     #[test]
@@ -314,22 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn a_file_larger_than_the_budget_is_rejected() {
+    fn oversized_context_is_rejected_before_decoding_a_split_codepoint() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write(&dir, "huge.md", &vec![b'x'; MAX_TOTAL_BYTES + 1024]);
-
-        assert!(load_context_files(&[path]).is_err());
-    }
-
-    #[test]
-    fn the_bounded_read_may_split_a_multibyte_char_without_panicking() {
-        // the reader truncates at a byte count, so it can cut a codepoint in half; the size
-        // check must reject the file before those bytes are ever parsed as UTF-8
-        let dir = tempfile::tempdir().unwrap();
-        let contents = "é".repeat(MAX_TOTAL_BYTES / 2 + 1024);
+        // The extra byte read to detect overflow splits the final é.
+        let contents = "é".repeat(MAX_TOTAL_BYTES / 2 + 1);
         let path = write(&dir, "multibyte.md", contents.as_bytes());
-
-        assert!(load_context_files(&[path]).is_err());
+        let err = load_context_files(&[path]).unwrap_err();
+        assert!(err.to_string().contains("total exceeds"), "{err:#}");
     }
 
     #[cfg(unix)]
@@ -363,17 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_meters_the_serialized_block_not_just_the_raw_bytes() {
-        // the wrapper (fence + path + separator) counts, so raw contents that fit exactly
-        // must still be rejected once the block around them is added
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(&dir, "exact.md", &vec![b'x'; MAX_TOTAL_BYTES]);
-
-        assert!(load_context_files(&[path]).is_err());
-    }
-
-    #[test]
-    fn a_block_that_lands_exactly_on_the_budget_is_accepted() {
+    fn serialized_context_fits_exactly_but_one_extra_byte_fails() {
         let dir = tempfile::tempdir().unwrap();
         let probe = ContextFile {
             path: dir.path().join("fit.md"),
@@ -384,25 +346,21 @@ mod tests {
 
         assert!(load_context_files(std::slice::from_ref(&fit)).is_ok());
 
+        // Even an empty file adds its wrapper to the serialized prompt.
+        let empty = write(&dir, "empty.md", b"");
+        assert!(load_context_files(&[fit, empty]).is_err());
+
         let over = write(&dir, "fit.md", &vec![b'x'; MAX_TOTAL_BYTES - overhead + 1]);
         assert!(load_context_files(&[over]).is_err());
     }
 
     #[test]
-    fn empty_files_consume_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty = write(&dir, "empty.md", b"");
-        let paths = vec![empty; MAX_TOTAL_BYTES];
-
-        // each empty file still costs its wrapper, so enough of them exhaust the budget
-        assert!(load_context_files(&paths).is_err());
-    }
-
-    #[test]
-    fn append_is_a_noop_without_files() {
+    fn empty_context_leaves_the_prompt_unchanged() {
+        let files = load_context_files(&[]).unwrap();
+        assert!(files.is_empty());
         let prompt = "review the diff".to_string();
 
-        assert_eq!(append_to_prompt(prompt.clone(), &[]), prompt);
+        assert_eq!(append_to_prompt(prompt.clone(), &files), prompt);
     }
 
     #[test]

@@ -654,18 +654,6 @@ mod tests {
     use super::*;
     use crate::presets::ReviewPreset;
 
-    /// Two unnamed (or same-named) reviewers must still get distinct trajectory identities —
-    /// before the index they shared one file stem AND one record label, interleaving
-    /// indistinguishably.
-    #[test]
-    fn colliding_reviewer_names_get_distinct_session_agents() {
-        assert_ne!(reviewer_session_agent(0, ""), reviewer_session_agent(1, ""));
-        assert_ne!(
-            reviewer_session_agent(0, "claude"),
-            reviewer_session_agent(1, "claude")
-        );
-    }
-
     fn presets(names: &[&str]) -> Vec<ReviewPreset> {
         names
             .iter()
@@ -681,19 +669,23 @@ mod tests {
         values.into_iter().all(|v| seen.insert(v))
     }
 
-    /// The preset fan-out is reviewers × presets, ordered preset-major, and the Ask path
-    /// (no presets) stays one job per reviewer.
     #[test]
-    fn job_count_is_reviewers_times_presets() {
+    fn review_jobs_are_ordered_by_preset_then_reviewer() {
         let ps = presets(&["security", "tone"]);
         let jobs = plan_jobs(&["claude", "gpt", "gemini"], Some(&ps));
-        assert_eq!(jobs.len(), 6);
-        assert_eq!(jobs[0].label, "security · claude");
-        assert_eq!(jobs[5].label, "tone · gemini");
-
-        let ask_jobs = plan_jobs(&["claude", "gpt"], None);
-        assert_eq!(ask_jobs.len(), 2);
-        assert_eq!(ask_jobs[0].label, "claude");
+        assert_eq!(
+            jobs.iter()
+                .map(|job| job.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "security · claude",
+                "security · gpt",
+                "security · gemini",
+                "tone · claude",
+                "tone · gpt",
+                "tone · gemini",
+            ]
+        );
     }
 
     /// Duplicate reviewer names must stay distinguishable in report headings and progress —
@@ -704,7 +696,6 @@ mod tests {
         let jobs = plan_jobs(&["claude", "claude"], Some(&ps));
         assert_eq!(jobs[0].label, "security · claude #1");
         assert_eq!(jobs[1].label, "security · claude #2");
-        assert!(all_unique(jobs.iter().map(|j| j.label.clone())));
     }
 
     /// A crafted reviewer name that embeds the dedup suffix cannot force two jobs to share
@@ -728,10 +719,17 @@ mod tests {
     /// The Ask path is a byte-compatibility surface: duplicate reviewer names keep their
     /// legacy identical labels there (collision repair is preset-run-only).
     #[test]
-    fn ask_jobs_keep_legacy_labels_even_when_names_collide() {
-        let jobs = plan_jobs(&["claude", "claude"], None);
-        assert_eq!(jobs[0].label, "claude");
-        assert_eq!(jobs[1].label, "claude");
+    fn ask_jobs_keep_reviewer_labels_but_have_distinct_sessions() {
+        for names in [["claude", "gpt"], ["claude", "claude"], ["", ""]] {
+            let jobs = plan_jobs(&names, None);
+            assert_eq!(
+                jobs.iter()
+                    .map(|job| job.label.as_str())
+                    .collect::<Vec<_>>(),
+                names
+            );
+            assert_ne!(jobs[0].session_agent, jobs[1].session_agent);
+        }
     }
 
     /// A preset reviewed by 1 of its N planned jobs must be distinguishable from a fully

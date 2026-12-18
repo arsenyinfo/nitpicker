@@ -246,60 +246,26 @@ mod tests {
         Args::try_parse_from(argv).expect("argv parses")
     }
 
-    fn ask_context(args: &Args) -> Vec<PathBuf> {
-        match &args.command {
-            Some(Command::Ask { context, .. }) => merged_context_files(&args.context, context),
-            _ => panic!("expected ask subcommand"),
+    #[test]
+    fn context_files_merge_in_cli_order_for_ask_pr_and_build() {
+        for command in ["ask", "pr", "build"] {
+            let mut argv = vec!["nitpicker", "--context-file", "/a", command];
+            if command != "pr" {
+                argv.push("topic");
+            }
+            argv.extend(["--context-file", "/b"]);
+            let args = parse(&argv);
+            let context = match args.command.as_ref().unwrap() {
+                Command::Ask { context, .. } | Command::Build { context, .. } => context,
+                Command::Pr(pr) => &pr.context,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                merged_context_files(&args.context, context),
+                [PathBuf::from("/a"), PathBuf::from("/b")],
+                "{command}"
+            );
         }
-    }
-
-    fn pr_context(args: &Args) -> Vec<PathBuf> {
-        match &args.command {
-            Some(Command::Pr(pr_args)) => merged_context_files(&args.context, &pr_args.context),
-            _ => panic!("expected pr subcommand"),
-        }
-    }
-
-    #[test]
-    fn context_file_before_the_subcommand_reaches_ask() {
-        let args = parse(&["nitpicker", "--context-file", "/a", "ask", "topic"]);
-        assert_eq!(ask_context(&args), [PathBuf::from("/a")]);
-    }
-
-    #[test]
-    fn context_file_after_the_subcommand_reaches_ask() {
-        let args = parse(&["nitpicker", "ask", "--context-file", "/a", "topic"]);
-        assert_eq!(ask_context(&args), [PathBuf::from("/a")]);
-    }
-
-    #[test]
-    fn context_files_split_around_the_subcommand_merge_in_cli_order() {
-        let args = parse(&[
-            "nitpicker",
-            "--context-file",
-            "/a",
-            "ask",
-            "--context-file",
-            "/b",
-            "topic",
-        ]);
-        assert_eq!(
-            ask_context(&args),
-            [PathBuf::from("/a"), PathBuf::from("/b")]
-        );
-
-        let args = parse(&[
-            "nitpicker",
-            "--context-file",
-            "/a",
-            "pr",
-            "--context-file",
-            "/b",
-        ]);
-        assert_eq!(
-            pr_context(&args),
-            [PathBuf::from("/a"), PathBuf::from("/b")]
-        );
     }
 
     #[test]
@@ -333,22 +299,6 @@ mod tests {
         }
     }
 
-    fn pr_presets(args: &Args) -> Vec<String> {
-        match &args.command {
-            Some(Command::Pr(pr_args)) => merged_presets(&args.presets, &pr_args.presets),
-            _ => panic!("expected pr subcommand"),
-        }
-    }
-
-    #[test]
-    fn preset_reaches_pr_from_either_side_of_the_subcommand() {
-        let args = parse(&["nitpicker", "--preset", "security", "pr"]);
-        assert_eq!(pr_presets(&args), ["security"]);
-
-        let args = parse(&["nitpicker", "pr", "--preset", "security"]);
-        assert_eq!(pr_presets(&args), ["security"]);
-    }
-
     /// Repeated flags append, commas split within one occurrence, and values split around
     /// the subcommand merge root-first (= command-line order) — same contract as
     /// `--context-file`, and the reason `--preset` is not a clap `global`.
@@ -362,7 +312,13 @@ mod tests {
             "--preset",
             "tone",
         ]);
-        assert_eq!(pr_presets(&args), ["security", "ml-rigor", "tone"]);
+        let Some(Command::Pr(pr)) = args.command else {
+            panic!("expected pr subcommand");
+        };
+        assert_eq!(
+            merged_presets(&args.presets, &pr.presets),
+            ["security", "ml-rigor", "tone"]
+        );
     }
 
     #[test]
@@ -422,26 +378,6 @@ mod tests {
                 "3"
             ]),
             Vec::<&str>::new()
-        );
-    }
-
-    #[test]
-    fn build_context_files_merge_around_the_subcommand() {
-        let args = parse(&[
-            "nitpicker",
-            "--context-file",
-            "a",
-            "build",
-            "x",
-            "--context-file",
-            "b",
-        ]);
-        let Some(Command::Build { context, .. }) = &args.command else {
-            panic!("expected build");
-        };
-        assert_eq!(
-            merged_context_files(&args.context, context),
-            [PathBuf::from("a"), PathBuf::from("b")]
         );
     }
 

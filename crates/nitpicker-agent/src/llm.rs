@@ -1906,14 +1906,10 @@ mod tests {
     use rig_core::ProviderError as CompletionError;
     use rig_core::completion::Usage;
     use rig_core::message::{CallId, ToolName};
+    use serde_json::json;
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    fn strip_think_blocks(text: &str) -> String {
-        scan_think_blocks(text).0
-    }
-    use serde_json::json;
 
     fn response_with(choice: Vec<AssistantContent>) -> CompletionResponse {
         CompletionResponse {
@@ -2913,71 +2909,66 @@ mod tests {
         assert!(closed.text().is_empty());
     }
 
-    /// A well-formed closed block is untouched by the recovery path.
     #[test]
-    fn think_tag_mentioned_mid_line_is_prose() {
-        let text = "The parser leaves an unclosed `<think>` open.\nThe rest of the answer.";
-        assert_eq!(strip_think_blocks(text), text);
-        assert_eq!(
-            strip_think_blocks("Intro.\n  <think>hidden</think>\nAnswer."),
-            "Intro.\n  \nAnswer."
-        );
-        assert_eq!(
-            strip_think_blocks("<think>a</think><think>b</think>Answer."),
-            "Answer."
-        );
+    fn scanner_strips_reasoning_blocks_and_preserves_surrounding_text() {
+        for (raw, expected) in [
+            ("<think></think>\n## Findings", "## Findings"),
+            (
+                "intro\n<think>\nstep 1\nstep 2\n</think>ok</think>",
+                "intro\nok",
+            ),
+            (
+                "Intro.\n  <think>hidden</think>\nAnswer.",
+                "Intro.\n  \nAnswer.",
+            ),
+            ("<think>a</think><think>b</think>Answer.", "Answer."),
+            (
+                "<think>outer <think>inner</think> tail</think>answer",
+                "answer",
+            ),
+            ("<think >hidden</think >visible", "visible"),
+            ("answer first\n<think>unfinished\nstep 2", "answer first"),
+            ("<think>round one</think>\n<think>round two", ""),
+        ] {
+            assert_eq!(scan_think_blocks(raw).0, expected, "input: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn scanner_preserves_prose_and_similar_tags() {
+        for raw in [
+            "plain review text",
+            "The parser leaves an unclosed `<think>` open.\nThe rest of the answer.",
+            "<thinking>kept</thinking>",
+        ] {
+            assert_eq!(scan_think_blocks(raw).0, raw);
+        }
     }
 
     #[test]
     fn closed_think_block_still_yields_only_the_answer() {
         let response = response_with(vec![AssistantContent::text(
-            "<think>weighing it up</think>Verdict: ship it.",
+            "<think>weighing it up</think>\n\nVerdict: ship it.",
         )]);
         assert_eq!(response.text(), "Verdict: ship it.");
     }
 
-    /// Rig normalizes Anthropic's disjoint input counts before returning them.
-    fn anthropic_usage(input: u64, output: u64, cached: u64, creation: u64) -> Usage {
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(input + cached + creation);
-        usage.output_tokens = Some(output);
-        usage.cached_input_tokens = Some(cached);
-        usage.cache_creation_input_tokens = Some(creation);
-        usage.total_tokens = Some(input + cached + creation + output);
-        usage
-    }
-
-    fn anthropic(usage: &Usage) -> TokenUsage {
-        TokenUsage::from_provider(usage)
-    }
-
-    fn prompt_inclusive(usage: &Usage) -> TokenUsage {
-        TokenUsage::from_provider(usage)
-    }
-
-    /// The same 3508-token prompt served from cache, as each provider reports it: Anthropic shows
-    /// `input_tokens: 52` with the rest under `cache_read`, OpenAI shows the whole prompt. Both
-    /// must meter identically, or a mixed-provider run sums numbers that mean different things —
-    /// and the Anthropic shape read raw is what hid 98% of the prompt.
     #[test]
-    fn provider_shapes_meter_a_cache_hit_identically() {
-        let from_anthropic = anthropic(&anthropic_usage(52, 8, 3456, 0));
-        let mut openai = Usage::new();
-        openai.input_tokens = Some(3508);
-        openai.output_tokens = Some(8);
-        openai.cached_input_tokens = Some(3456);
-        openai.total_tokens = Some(3516);
-        let from_openai = prompt_inclusive(&openai);
+    fn cached_prompt_counts_once_and_triggers_compaction() {
+        // Rig includes cache hits in the prompt token count.
+        let mut usage = Usage::new();
+        usage.input_tokens = Some(3508);
+        usage.output_tokens = Some(8);
+        usage.cached_input_tokens = Some(3456);
+        usage.total_tokens = Some(3516);
 
-        assert_eq!(from_anthropic.input_tokens, 3508);
-        assert_eq!(from_anthropic.input_tokens, from_openai.input_tokens);
-        assert_eq!(
-            from_anthropic.cached_input_tokens,
-            from_openai.cached_input_tokens
-        );
-        for usage in [from_anthropic, from_openai] {
-            assert_eq!(usage.total_tokens, usage.input_tokens + usage.output_tokens);
-        }
+        let metered = TokenUsage::from_provider(&usage);
+        assert_eq!(metered.input_tokens, 3508);
+        assert_eq!(metered.cached_input_tokens, 3456);
+        assert_eq!(metered.total_tokens, 3516);
+        let mut window = ConversationUsageWindow::new(Some(3000));
+        window.record(metered);
+        assert!(window.should_compact());
     }
 
     /// Gemini reports thinking and tool-use prompts beside both `input_tokens` and
@@ -2994,7 +2985,7 @@ mod tests {
         usage.tool_use_prompt_tokens = Some(12);
         usage.cached_input_tokens = Some(8);
         usage.total_tokens = Some(100);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 40);
         assert_eq!(usage.cached_input_tokens, 8);
     }
@@ -3008,7 +2999,7 @@ mod tests {
         usage.output_tokens = Some(10);
         usage.cached_input_tokens = Some(5);
         usage.total_tokens = Some(515);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 500);
         assert_eq!(usage.total_tokens, 510);
     }
@@ -3019,15 +3010,18 @@ mod tests {
         let mut usage = Usage::new();
         usage.input_tokens = Some(1200);
         usage.output_tokens = Some(40);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 1200);
         assert_eq!(usage.total_tokens, 1240);
     }
 
-    /// Anthropic charges a cache *write* too, and reports it outside `input_tokens` like a read.
     #[test]
-    fn anthropic_cache_writes_count_toward_the_prompt() {
-        let usage = anthropic(&anthropic_usage(90, 10, 0, 4100));
+    fn cache_writes_are_already_included_in_the_prompt() {
+        let mut usage = Usage::new();
+        usage.input_tokens = Some(4190);
+        usage.output_tokens = Some(10);
+        usage.cache_creation_input_tokens = Some(4100);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.cache_creation_input_tokens, 4100);
         assert_eq!(usage.input_tokens, 4190);
         assert_eq!(usage.total_tokens, 4200);
@@ -3044,20 +3038,11 @@ mod tests {
         usage.total_tokens = Some(15);
         usage.cached_input_tokens = Some(5_000);
         usage.cache_creation_input_tokens = Some(700);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 10);
         assert_eq!(usage.total_tokens, 15);
         assert_eq!(usage.cached_input_tokens, 5_000);
         assert_eq!(usage.cache_creation_input_tokens, 700);
-    }
-
-    /// The whole point of the normalization: a cache hit must still trip the compaction
-    /// threshold, since the full prompt is what gets re-sent next turn.
-    #[test]
-    fn compaction_threshold_sees_the_cached_prompt() {
-        let mut window = ConversationUsageWindow::new(Some(3_000));
-        window.record(anthropic(&anthropic_usage(52, 8, 3456, 0)));
-        assert!(window.should_compact());
     }
 
     /// The cache fields are `#[serde(default)]` so trajectories written before they existed
@@ -3214,74 +3199,9 @@ mod tests {
     }
 
     #[test]
-    fn strips_full_think_block() {
-        let raw = "<think>let me reason about this</think>\n\nThe bug is in foo().";
-        assert_eq!(strip_think_blocks(raw), "The bug is in foo().");
-    }
-
-    #[test]
-    fn strips_stray_empty_think_tags() {
-        // OpenRouter hoists MiniMax's reasoning into a separate field but leaves the tags.
-        let raw = "<think></think>\n## Findings\n- looks fine";
-        assert_eq!(strip_think_blocks(raw), "## Findings\n- looks fine");
-    }
-
-    #[test]
-    fn strips_unbalanced_and_multiline_think() {
-        let raw = "intro\n<think>\nstep 1\nstep 2\n</think>verdict: ok</think>";
-        assert_eq!(strip_think_blocks(raw), "intro\nverdict: ok");
-    }
-
-    #[test]
-    fn leaves_non_think_text_untouched() {
-        let raw = "no reasoning tags here, just review text";
-        assert_eq!(strip_think_blocks(raw), raw);
-    }
-
-    #[test]
-    fn strips_unterminated_think_to_eof() {
-        // a streamed/truncated block with no closing tag must not leak its body.
-        let raw = "answer first\n<think>reasoning that never closes\nstep 2";
-        assert_eq!(strip_think_blocks(raw), "answer first");
-    }
-
-    #[test]
-    fn all_reasoning_collapses_to_empty() {
-        // an all-think response (incl. the multi-block join) must be empty so the
-        // agent loop's is_empty() nudge path fires instead of returning "\n".
-        let joined = format!("{}\n{}", "<think>round one</think>", "<think>round two");
-        assert_eq!(strip_think_blocks(&joined), "");
-    }
-
-    #[test]
     fn response_text_collapses_whitespace_only_content_to_empty() {
         let response = response_with(vec![AssistantContent::text(" \n\t ")]);
         assert!(response.text().is_empty());
-    }
-
-    #[test]
-    fn strips_nested_think_blocks() {
-        // a single non-greedy regex stops at the first </think> and leaks the tail; the
-        // depth-tracking scanner must drop the whole balanced span.
-        let raw = "<think>outer <think>inner</think> still hidden</think>answer";
-        assert_eq!(strip_think_blocks(raw), "answer");
-    }
-
-    #[test]
-    fn strips_whitespace_padded_think_tags() {
-        // `<think >` must be recognized as an open tag, not leaked as content.
-        let raw = "<think >hidden</think >visible";
-        assert_eq!(strip_think_blocks(raw), "visible");
-    }
-
-    #[test]
-    fn leaves_thinking_word_untouched() {
-        // `<thinking>` is a different tag — the char after `think` must be ws or `>`.
-        let raw = "see <thinking>kept</thinking> here";
-        assert_eq!(
-            strip_think_blocks(raw),
-            "see <thinking>kept</thinking> here"
-        );
     }
 
     #[test]
