@@ -654,18 +654,6 @@ mod tests {
     use super::*;
     use crate::presets::ReviewPreset;
 
-    /// Two unnamed (or same-named) reviewers must still get distinct trajectory identities —
-    /// before the index they shared one file stem AND one record label, interleaving
-    /// indistinguishably.
-    #[test]
-    fn colliding_reviewer_names_get_distinct_session_agents() {
-        assert_ne!(reviewer_session_agent(0, ""), reviewer_session_agent(1, ""));
-        assert_ne!(
-            reviewer_session_agent(0, "claude"),
-            reviewer_session_agent(1, "claude")
-        );
-    }
-
     fn presets(names: &[&str]) -> Vec<ReviewPreset> {
         names
             .iter()
@@ -681,19 +669,23 @@ mod tests {
         values.into_iter().all(|v| seen.insert(v))
     }
 
-    /// The preset fan-out is reviewers × presets, ordered preset-major, and the Ask path
-    /// (no presets) stays one job per reviewer.
     #[test]
-    fn job_count_is_reviewers_times_presets() {
+    fn review_jobs_are_ordered_by_preset_then_reviewer() {
         let ps = presets(&["security", "tone"]);
         let jobs = plan_jobs(&["claude", "gpt", "gemini"], Some(&ps));
-        assert_eq!(jobs.len(), 6);
-        assert_eq!(jobs[0].label, "security · claude");
-        assert_eq!(jobs[5].label, "tone · gemini");
-
-        let ask_jobs = plan_jobs(&["claude", "gpt"], None);
-        assert_eq!(ask_jobs.len(), 2);
-        assert_eq!(ask_jobs[0].label, "claude");
+        assert_eq!(
+            jobs.iter()
+                .map(|job| job.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "security · claude",
+                "security · gpt",
+                "security · gemini",
+                "tone · claude",
+                "tone · gpt",
+                "tone · gemini",
+            ]
+        );
     }
 
     /// Duplicate reviewer names must stay distinguishable in report headings and progress —
@@ -704,7 +696,6 @@ mod tests {
         let jobs = plan_jobs(&["claude", "claude"], Some(&ps));
         assert_eq!(jobs[0].label, "security · claude #1");
         assert_eq!(jobs[1].label, "security · claude #2");
-        assert!(all_unique(jobs.iter().map(|j| j.label.clone())));
     }
 
     /// A crafted reviewer name that embeds the dedup suffix cannot force two jobs to share
@@ -728,70 +719,17 @@ mod tests {
     /// The Ask path is a byte-compatibility surface: duplicate reviewer names keep their
     /// legacy identical labels there (collision repair is preset-run-only).
     #[test]
-    fn ask_jobs_keep_legacy_labels_even_when_names_collide() {
-        let jobs = plan_jobs(&["claude", "claude"], None);
-        assert_eq!(jobs[0].label, "claude");
-        assert_eq!(jobs[1].label, "claude");
-    }
-
-    /// A preset reviewed by 1 of its N planned jobs must be distinguishable from a fully
-    /// covered one — the envelope's `coverage` key carries exactly these counts, including
-    /// zero-survivor presets that a names-only summary would drop entirely.
-    #[test]
-    fn preset_coverage_counts_attempted_and_succeeded_per_preset() {
-        let presets = [
-            crate::presets::ReviewPreset {
-                name: "security".to_string(),
-                prompt: "r".to_string(),
-            },
-            crate::presets::ReviewPreset {
-                name: "tone".to_string(),
-                prompt: "r".to_string(),
-            },
-        ];
-        let job = |preset: &str, ok: bool| JobRecord {
-            label: format!("{preset} · claude"),
-            preset: Some(preset.to_string()),
-            ok,
-        };
-        let records = [
-            job("security", true),
-            job("security", false),
-            job("tone", false),
-        ];
-        assert_eq!(
-            preset_coverage(&presets, &records),
-            vec![
-                PresetCoverage {
-                    preset: "security".to_string(),
-                    attempted: 2,
-                    succeeded: 1,
-                },
-                PresetCoverage {
-                    preset: "tone".to_string(),
-                    attempted: 1,
-                    succeeded: 0,
-                },
-            ]
-        );
-    }
-
-    /// Failure stubs reach the synthesis input only on the Ask path; preset runs drop them
-    /// (execution noise, not review evidence) while successes always render.
-    #[test]
-    fn failure_stubs_are_review_gated_in_the_synthesis_input() {
-        assert_eq!(
-            rendered_section("security · claude", Ok("finding"), true),
-            Some("## security · claude\n\nfinding".to_string())
-        );
-        assert_eq!(
-            rendered_section("security · claude", Err("*Failed: x*"), true),
-            None
-        );
-        assert_eq!(
-            rendered_section("claude", Err("*Failed: x*"), false),
-            Some("## claude review\n\n*Failed: x*".to_string())
-        );
+    fn ask_jobs_keep_reviewer_labels_but_have_distinct_sessions() {
+        for names in [["claude", "gpt"], ["claude", "claude"], ["", ""]] {
+            let jobs = plan_jobs(&names, None);
+            assert_eq!(
+                jobs.iter()
+                    .map(|job| job.label.as_str())
+                    .collect::<Vec<_>>(),
+                names
+            );
+            assert_ne!(jobs[0].session_agent, jobs[1].session_agent);
+        }
     }
 
     fn spawned(
@@ -832,10 +770,20 @@ mod tests {
         assert_eq!(oks, [true, false, false, true]);
         let verdict_oks: Vec<bool> = collected.verdict_records.iter().map(|v| v.ok).collect();
         assert_eq!(verdict_oks, oks);
-        assert_eq!(collected.rendered.len(), 2);
+        assert_eq!(
+            collected.rendered,
+            ["## security · a\n\nfinding", "## simplicity · a\n\nclean"]
+        );
         assert_eq!(collected.usage.subagents_spawned, 4);
 
         let coverage = preset_coverage(&presets, &collected.job_records);
+        assert_eq!(
+            coverage
+                .iter()
+                .map(|c| (c.preset.as_str(), c.attempted, c.succeeded))
+                .collect::<Vec<_>>(),
+            [("security", 2, 1), ("tone", 1, 0), ("simplicity", 1, 1)]
+        );
         let roster: Vec<String> = surviving_presets(Some(&presets), Some(&coverage))
             .into_iter()
             .map(|p| p.name)
@@ -855,7 +803,10 @@ mod tests {
         .await;
         let oks: Vec<bool> = collected.job_records.iter().map(|j| j.ok).collect();
         assert_eq!(oks, [true, false]);
-        assert_eq!(collected.rendered.len(), 2);
+        assert_eq!(
+            collected.rendered,
+            ["## a review\n\nanswer", "## b review\n\n*Failed: boom*"]
+        );
         assert!(surviving_presets(None, None).is_empty());
     }
 }

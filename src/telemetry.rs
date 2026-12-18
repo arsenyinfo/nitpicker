@@ -341,97 +341,40 @@ mod tests {
     use tracing::{info_span, warn};
     use tracing_subscriber::layer::Context;
 
-    fn env(pairs: &[(&str, &str)]) -> OtelEnv {
+    #[test]
+    fn export_requires_an_endpoint_and_respects_sdk_opt_out() {
         let mut env = OtelEnv::default();
-        for (name, value) in pairs {
-            let slot = match *name {
-                "OTEL_SDK_DISABLED" => &mut env.sdk_disabled,
-                "OTEL_EXPORTER_OTLP_ENDPOINT" => &mut env.endpoint,
-                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => &mut env.traces_endpoint,
-                "OTEL_EXPORTER_OTLP_PROTOCOL" => &mut env.protocol,
-                "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL" => &mut env.traces_protocol,
-                other => panic!("unknown var {other}"),
-            };
-            *slot = Some(value.to_string());
+        assert_eq!(env.activation(), Activation::Off);
+        env.endpoint = Some("   ".into());
+        env.protocol = Some("http/protobuf".into());
+        assert_eq!(env.activation(), Activation::Off);
+
+        env.traces_endpoint = Some("http://localhost:4318/v1/traces".into());
+        assert_eq!(env.activation(), Activation::On);
+        env.sdk_disabled = Some("TRUE".into());
+        assert_eq!(env.activation(), Activation::Off);
+        env.sdk_disabled = Some("false".into());
+        assert_eq!(env.activation(), Activation::On);
+    }
+
+    #[test]
+    fn traces_protocol_overrides_the_general_protocol() {
+        let mut env = OtelEnv {
+            endpoint: Some("http://localhost:4318".into()),
+            ..Default::default()
+        };
+        assert_eq!(env.activation(), Activation::On);
+        for protocol in ["grpc", "http/json"] {
+            env.protocol = Some(protocol.into());
+            assert_eq!(
+                env.activation(),
+                Activation::Unsupported {
+                    protocol: protocol.into()
+                }
+            );
         }
-        env
-    }
-
-    #[test]
-    fn export_is_off_without_an_endpoint() {
-        assert_eq!(env(&[]).activation(), Activation::Off);
-        assert_eq!(
-            env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "   ")]).activation(),
-            Activation::Off
-        );
-        assert_eq!(
-            env(&[("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")]).activation(),
-            Activation::Off,
-            "a protocol alone activates nothing"
-        );
-    }
-
-    #[test]
-    fn either_endpoint_variable_turns_export_on() {
-        assert_eq!(
-            env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")]).activation(),
-            Activation::On
-        );
-        assert_eq!(
-            env(&[(
-                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-                "http://localhost:4318/v1/traces"
-            )])
-            .activation(),
-            Activation::On
-        );
-    }
-
-    #[test]
-    fn sdk_disabled_wins_over_an_endpoint() {
-        let on = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
-        assert_eq!(
-            env(&[on, ("OTEL_SDK_DISABLED", "true")]).activation(),
-            Activation::Off
-        );
-        assert_eq!(
-            env(&[on, ("OTEL_SDK_DISABLED", "TRUE")]).activation(),
-            Activation::Off
-        );
-        assert_eq!(
-            env(&[on, ("OTEL_SDK_DISABLED", "false")]).activation(),
-            Activation::On
-        );
-    }
-
-    #[test]
-    fn only_http_protobuf_is_supported_and_the_traces_protocol_wins() {
-        let on = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318");
-        assert_eq!(
-            env(&[on, ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")]).activation(),
-            Activation::Unsupported {
-                protocol: "grpc".to_string()
-            }
-        );
-        assert_eq!(
-            env(&[on, ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")]).activation(),
-            Activation::Unsupported {
-                protocol: "http/json".to_string()
-            }
-        );
-        assert_eq!(
-            env(&[on, ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")]).activation(),
-            Activation::On
-        );
-        assert_eq!(
-            env(&[
-                on,
-                ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
-                ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf"),
-            ])
-            .activation(),
-            Activation::On
-        );
+        env.traces_protocol = Some("http/protobuf".into());
+        assert_eq!(env.activation(), Activation::On);
     }
 
     #[derive(Clone, Default)]

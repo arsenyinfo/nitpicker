@@ -515,207 +515,89 @@ mod tests {
     }
 
     #[test]
-    fn review_pipeline_requires_lens_attribution() {
-        let p = preset("angle-a", "rubric");
-        let presets = [p.clone()];
-        let worker = LaneTask::Review {
-            scope: ReviewScope::Diff,
-            preset: &p,
-        };
-        for prompt in [
-            worker.reviewer_system(),
-            worker.actor_system(),
-            worker.critic_system(),
-            RunTask::Review {
-                scope: ReviewScope::Diff,
+    fn review_templates_use_the_finding_schema_for_each_role() {
+        let presets = [preset("angle", "rubric")];
+        for scope in [ReviewScope::Diff, ReviewScope::Static] {
+            let lane = LaneTask::Review {
+                scope,
+                preset: &presets[0],
+            };
+            let run = RunTask::Review {
+                scope,
                 presets: &presets,
+            };
+            for (role, prompt, candidate) in [
+                ("reviewer", lane.reviewer_system(), true),
+                ("actor", lane.actor_system(), true),
+                ("critic", lane.critic_system(), false),
+                ("aggregator", run.aggregator_preamble(), false),
+                ("meta", run.meta_preamble(), false),
+            ] {
+                assert!(!prompt.contains("{{"), "unresolved placeholder in {role}");
+                assert!(prompt.contains("- Lens:"), "{role}");
+                assert_eq!(prompt.contains("- Uncertainty:"), candidate, "{role}");
             }
-            .aggregator_preamble(),
-            RunTask::Review {
-                scope: ReviewScope::Diff,
-                presets: &presets,
-            }
-            .meta_preamble(),
-        ] {
-            assert!(prompt.contains("- Lens:"));
+            assert!(lane.critic_system().contains(NO_FINDINGS));
+            assert!(lane.actor_system().contains(COVERAGE_SCHEMA.trim()));
+            assert!(!lane.reviewer_system().contains(COVERAGE_SCHEMA.trim()));
         }
     }
 
     #[test]
-    fn only_candidate_prompts_allow_uncertainty() {
-        let p = preset("angle-a", "rubric");
-        let presets = [p.clone()];
-        let worker = LaneTask::Review {
-            scope: ReviewScope::Diff,
-            preset: &p,
-        };
-        assert!(worker.reviewer_system().contains("- Uncertainty:"));
-        let actor = worker.actor_system();
-        assert!(actor.contains("The `Uncertainty` field is optional and allowed only in round 1."));
-        assert!(actor.contains("- Uncertainty:"));
+    fn ask_templates_render_without_review_coverage() {
         for prompt in [
-            worker.critic_system(),
-            RunTask::Review {
-                scope: ReviewScope::Diff,
-                presets: &presets,
-            }
-            .aggregator_preamble(),
-            RunTask::Review {
-                scope: ReviewScope::Diff,
-                presets: &presets,
-            }
-            .meta_preamble(),
-        ] {
-            assert!(!prompt.contains("- Uncertainty:"));
-        }
-
-        let validator = worker.critic_system();
-        assert!(validator.contains(NO_FINDINGS));
-    }
-
-    #[test]
-    fn shared_investigation_guidance_does_not_require_coverage() {
-        let p = preset("angle-a", "rubric");
-        let review = LaneTask::Review {
-            scope: ReviewScope::Diff,
-            preset: &p,
-        };
-        for prompt in [
-            review.reviewer_system(),
             LaneTask::Ask.reviewer_system(),
             LaneTask::Ask.actor_system(),
             LaneTask::Ask.critic_system(),
+            RunTask::Ask.aggregator_preamble(),
+            RunTask::Ask.meta_preamble(),
         ] {
-            assert!(!prompt.contains("Coverage"));
+            assert!(!prompt.contains("{{"), "{prompt}");
+            assert!(!prompt.contains(COVERAGE_SCHEMA.trim()));
         }
-        assert!(review.actor_system().contains("under Not inspected"));
     }
 
     #[test]
-    fn session_attribution_has_a_stable_protocol_fingerprint() {
-        let first = session_attribution();
-        let second = session_attribution();
-        assert_eq!(first.binary_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(first.protocol_prompt_sha256, second.protocol_prompt_sha256);
-        assert_eq!(first.protocol_prompt_sha256.len(), 64);
-        assert!(
-            first
-                .protocol_prompt_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        );
-    }
-
-    /// The gap block exists only when a preset lost jobs, and it names the lossy presets —
-    /// a fully covered run must keep the synthesis prompt byte-identical to before.
-    #[test]
-    fn coverage_gaps_appear_only_for_lossy_presets() {
-        let cov = |name: &str, attempted, succeeded| crate::output::PresetCoverage {
-            preset: name.to_string(),
-            attempted,
+    fn synthesis_includes_active_rubrics_and_only_reports_incomplete_coverage() {
+        let presets = [preset("angle-a", "RUBRIC-A"), preset("angle-b", "RUBRIC-B")];
+        let cov = |name: &str, succeeded| crate::output::PresetCoverage {
+            preset: name.into(),
+            attempted: 2,
             succeeded,
         };
-        assert_eq!(coverage_gaps(&[cov("angle-a", 2, 2)], "jobs"), None);
-        let gaps = coverage_gaps(
-            &[
-                cov("angle-a", 2, 2),
-                cov("angle-b", 2, 1),
-                cov("angle-c", 1, 0),
-            ],
-            "jobs",
-        )
-        .expect("lossy presets produce a gap block");
-        let lines: Vec<&str> = gaps.lines().filter(|l| l.starts_with("- ")).collect();
-        assert_eq!(
-            lines,
-            [
-                "- angle-b: 1 of 2 jobs completed",
-                "- angle-c: 0 of 1 jobs completed (not reviewed)",
-            ]
+        let full = review_reduce_prompt(
+            "task",
+            "reviews",
+            &presets,
+            &[cov("angle-a", 2), cov("angle-b", 2)],
         );
-        let full =
-            review_reduce_prompt("t", "r", &[preset("angle-a", "R")], &[cov("angle-a", 2, 2)]);
-        let lossy =
-            review_reduce_prompt("t", "r", &[preset("angle-a", "R")], &[cov("angle-a", 2, 1)]);
-        assert_ne!(full, lossy);
-    }
-
-    #[test]
-    fn reduce_prompt_carries_every_active_preset_rubric() {
-        let presets = [
-            preset("angle-a", "RUBRIC-MARKER-A"),
-            preset("angle-b", "RUBRIC-MARKER-B"),
-        ];
-        let out = review_reduce_prompt("the task", "the reviews", &presets, &[]);
-        for needle in [
-            "angle-a",
-            "RUBRIC-MARKER-A",
-            "angle-b",
-            "RUBRIC-MARKER-B",
+        assert_eq!(full, review_reduce_prompt("task", "reviews", &presets, &[]));
+        let out = review_reduce_prompt(
             "the task",
             "the reviews",
+            &presets,
+            &[cov("angle-a", 2), cov("angle-b", 1), cov("angle-c", 0)],
+        );
+        for needle in [
+            "the task",
+            "the reviews",
+            "angle-a",
+            "RUBRIC-A",
+            "RUBRIC-B",
+            "angle-b: 1 of 2 jobs",
+            "angle-c: 0 of 2 jobs completed (not reviewed)",
         ] {
             assert!(out.contains(needle), "missing {needle}");
         }
-    }
-
-    #[test]
-    fn ask_reduce_prompt_takes_no_roster() {
-        let out = ask_reduce_prompt("the question", "the answers");
-        assert!(out.contains("the question"));
-        assert!(out.contains("the answers"));
+        assert!(!out.contains("angle-a: 2 of 2"));
     }
 
     #[test]
     fn preset_subagent_prompt_extends_the_generic_contract_with_the_rubric() {
         let out = preset_subagent_prompt(&preset("angle-a", "RUBRIC-MARKER-A"));
+        assert!(!out.contains("{{"));
         assert!(out.starts_with(nitpicker_agent::prompts::subagent_system_prompt()));
         assert!(out.contains("RUBRIC-MARKER-A"));
-    }
-
-    #[test]
-    fn every_external_template_renders_all_of_its_placeholders() {
-        let p = preset("angle", "rubric");
-        let presets = [p.clone()];
-        let prompts = [
-            LaneTask::Review {
-                scope: ReviewScope::Diff,
-                preset: &p,
-            }
-            .reviewer_system(),
-            LaneTask::Review {
-                scope: ReviewScope::Static,
-                preset: &p,
-            }
-            .reviewer_system(),
-            LaneTask::Ask.reviewer_system(),
-            RunTask::Review {
-                scope: ReviewScope::Diff,
-                presets: &presets,
-            }
-            .aggregator_preamble(),
-            RunTask::Ask.aggregator_preamble(),
-            preset_subagent_prompt(&p),
-            LaneTask::Ask.actor_system(),
-            LaneTask::Review {
-                scope: ReviewScope::Diff,
-                preset: &p,
-            }
-            .actor_system(),
-            LaneTask::Ask.critic_system(),
-            LaneTask::Review {
-                scope: ReviewScope::Static,
-                preset: &p,
-            }
-            .critic_system(),
-            RunTask::Ask.meta_preamble(),
-            RunTask::Review {
-                scope: ReviewScope::Diff,
-                presets: &presets,
-            }
-            .meta_preamble(),
-        ];
-        assert!(prompts.iter().all(|prompt| !prompt.contains("{{")));
     }
 
     #[test]

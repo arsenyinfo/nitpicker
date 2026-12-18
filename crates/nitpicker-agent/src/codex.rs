@@ -921,7 +921,8 @@ mod tests {
             "data: {}\n\n",
             json!({ "type": "response.failed", "error": { "message": "boom" } })
         );
-        assert!(codex_reply(sse).await.is_err());
+        let err = codex_reply(sse).await.unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
     }
 
     #[tokio::test]

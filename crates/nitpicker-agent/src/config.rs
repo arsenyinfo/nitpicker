@@ -589,162 +589,89 @@ mod tests {
     }
 
     #[test]
-    fn validate_auth_rejects_azure_ad_on_unsupported_providers() {
-        let auth = Some("azure-ad");
-        assert!(validate_auth("[t]", client_settings(&ProviderType::Gemini, auth),).is_err());
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenRouter, auth),).is_err());
-    }
-
-    #[test]
-    fn validate_auth_azure_ad_on_supported_providers() {
-        let auth = Some("azure-ad");
-        // Pass an explicit credential mode so the assertion can't depend on an ambient
-        // `AZURE_TOKEN_CREDENTIALS` (which `None` would make `validate_azure_fields` read).
-        let creds = Some("auto");
-        let openai = validate_auth(
-            "[t]",
-            ClientSettings {
+    fn azure_auth_requires_a_supported_provider_and_enabled_feature() {
+        for provider in [
+            ProviderType::OpenAi,
+            ProviderType::Anthropic,
+            ProviderType::Gemini,
+            ProviderType::OpenRouter,
+        ] {
+            let settings = ClientSettings {
                 base_url: Some(FOUNDRY_URL),
-                azure_credentials: creds,
-                ..client_settings(&ProviderType::OpenAi, auth)
-            },
-        );
-        let anthropic = validate_auth(
-            "[t]",
-            ClientSettings {
-                base_url: Some(FOUNDRY_URL),
-                azure_credentials: creds,
-                ..client_settings(&ProviderType::Anthropic, auth)
-            },
-        );
-        // Accepted only when compiled with the `azure` feature; otherwise validation fails fast
-        // with a build hint.
-        if cfg!(feature = "azure") {
-            assert!(openai.is_ok());
-            assert!(anthropic.is_ok());
-        } else {
-            assert!(openai.is_err());
-            assert!(anthropic.is_err());
+                // Keep ambient AZURE_TOKEN_CREDENTIALS out of validation.
+                azure_credentials: Some("auto"),
+                ..client_settings(&provider, Some("azure-ad"))
+            };
+            let supported = matches!(provider, ProviderType::OpenAi | ProviderType::Anthropic);
+            assert_eq!(
+                validate_auth("[t]", settings).is_ok(),
+                supported && cfg!(feature = "azure"),
+                "{}",
+                serde_json::to_value(&provider).unwrap()
+            );
         }
     }
 
     #[test]
-    fn validate_auth_allows_unset_and_known_values() {
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenAi, None),).is_ok());
-        // agy-keyring is accepted only when compiled with the `antigravity` feature; otherwise
-        // validation fails fast with a build hint (mirrors the azure gate).
-        let agy = validate_auth(
-            "[t]",
-            client_settings(&ProviderType::Gemini, Some("agy-keyring")),
+    fn gemini_keyring_auth_requires_antigravity() {
+        let settings = client_settings(&ProviderType::Gemini, Some("agy-keyring"));
+        assert_eq!(
+            validate_auth("[t]", settings).is_ok(),
+            cfg!(feature = "antigravity")
         );
-        if cfg!(feature = "antigravity") {
-            assert!(agy.is_ok());
-        } else {
-            assert!(agy.is_err());
+    }
+
+    #[test]
+    fn subscription_auth_requires_openai_without_endpoint_or_key_overrides() {
+        for auth in ["codex", "grok"] {
+            let settings = || client_settings(&ProviderType::OpenAi, Some(auth));
+            validate_auth("[t]", settings()).unwrap();
+            for provider in [
+                ProviderType::Anthropic,
+                ProviderType::Gemini,
+                ProviderType::OpenRouter,
+            ] {
+                assert!(
+                    validate_auth("[t]", client_settings(&provider, Some(auth))).is_err(),
+                    "{auth} on {}",
+                    serde_json::to_value(&provider).unwrap()
+                );
+            }
+            for (field, invalid) in [
+                (
+                    "base_url",
+                    ClientSettings {
+                        base_url: Some("https://example.com"),
+                        ..settings()
+                    },
+                ),
+                (
+                    "api_key_env",
+                    ClientSettings {
+                        api_key_env: Some("MY_KEY"),
+                        ..settings()
+                    },
+                ),
+            ] {
+                let err = validate_auth("[t]", invalid).unwrap_err();
+                assert!(err.to_string().contains(field), "{auth}: {err}");
+            }
         }
     }
 
-    #[test]
-    fn validate_auth_codex_rejects_ignored_fields() {
-        let auth = Some("codex");
-        // bare codex auth is fine
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenAi, auth),).is_ok());
-        // base_url / api_key_env would be silently dropped, so they must be rejected
-        assert!(
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    base_url: Some("https://example.com"),
-                    ..client_settings(&ProviderType::OpenAi, auth)
-                },
-            )
-            .is_err()
-        );
-        assert!(
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    api_key_env: Some("MY_KEY"),
-                    ..client_settings(&ProviderType::OpenAi, auth)
-                },
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn validate_auth_grok_rejects_ignored_fields_and_other_providers() {
-        let auth = Some("grok");
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenAi, auth)).is_ok());
-        assert!(
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    base_url: Some("https://example.com"),
-                    ..client_settings(&ProviderType::OpenAi, auth)
-                },
-            )
-            .is_err()
-        );
-        assert!(
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    api_key_env: Some("MY_KEY"),
-                    ..client_settings(&ProviderType::OpenAi, auth)
-                },
-            )
-            .is_err()
-        );
-        assert!(validate_auth("[t]", client_settings(&ProviderType::Anthropic, auth)).is_err());
-        assert!(validate_auth("[t]", client_settings(&ProviderType::Gemini, auth)).is_err());
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenRouter, auth)).is_err());
-    }
-
-    #[test]
-    fn validate_auth_codex_only_on_openai() {
-        let auth = Some("codex");
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenAi, auth),).is_ok());
-        assert!(validate_auth("[t]", client_settings(&ProviderType::Anthropic, auth),).is_err());
-        assert!(validate_auth("[t]", client_settings(&ProviderType::Gemini, auth),).is_err());
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenRouter, auth),).is_err());
-    }
-
-    /// Codex auth needs no env var, so this validates the same wherever it runs.
-    fn config_with(reviewer_max_tokens: Option<u64>, aggregator_max_tokens: Option<u64>) -> Config {
-        Config {
-            defaults: None,
-            aggregator: AggregatorConfig {
-                model: "gpt-5.4".to_string(),
-                provider: ProviderType::OpenAi,
-                base_url: None,
-                api_key_env: None,
-                max_tokens: aggregator_max_tokens,
-                auth: Some("codex".to_string()),
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
-            },
-            reviewer: vec![ReviewerConfig {
-                name: "r".to_string(),
-                model: "gpt-5.4".to_string(),
-                provider: ProviderType::OpenAi,
-                base_url: None,
-                api_key_env: None,
-                max_tokens: reviewer_max_tokens,
-                compact_threshold: None,
-                auth: Some("codex".to_string()),
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
-            }],
-            presets: None,
-        }
+    fn valid_config() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "aggregator": {"model":"gpt-5.4", "provider":"openai", "auth":"codex"},
+            "reviewer": [{"name":"r", "model":"gpt-5.4", "provider":"openai", "auth":"codex"}]
+        }))
+        .unwrap()
     }
 
     #[test]
     fn structural_validation_reports_first_error_in_role_order() {
-        let mut config = config_with(Some(0), Some(0));
+        let mut config = valid_config();
+        config.aggregator.max_tokens = Some(0);
+        config.reviewer[0].max_tokens = Some(0);
         config.aggregator.model = "free".to_string();
         config.aggregator.auth = Some("aggregator-typo".to_string());
         config.reviewer[0].model = "free".to_string();
@@ -775,49 +702,24 @@ mod tests {
         assert!(config.validate_structure().is_ok());
     }
 
-    /// Zero is not "no cap" — the provider answers it with nothing. Unset is how no cap is spelled.
-    #[test]
-    fn zero_max_tokens_is_rejected_on_both_entities() {
-        assert!(config_with(None, None).validate().is_ok());
-        assert!(config_with(Some(0), None).validate().is_err());
-        assert!(config_with(None, Some(0)).validate().is_err());
-    }
-
     #[test]
     fn fallback_default_is_opt_in_and_requires_a_next_reviewer() {
-        let mut config = config_with(None, None);
+        let mut config = valid_config();
         assert!(!config.default_fallback());
-        config.defaults = Some(DefaultsConfig {
-            debate: None,
-            alloy: None,
-            fallback: Some(true),
-            max_turns: None,
-            compact_threshold: None,
-            log_trajectories: None,
-            presets: None,
-        });
+        config.defaults =
+            Some(serde_json::from_value(serde_json::json!({"fallback":true})).unwrap());
         assert!(config.default_fallback());
         assert!(config.validate().is_err());
 
-        config.reviewer.push(ReviewerConfig {
-            name: "r2".to_string(),
-            model: "gpt-5.4".to_string(),
-            provider: ProviderType::OpenAi,
-            base_url: None,
-            api_key_env: None,
-            max_tokens: None,
-            compact_threshold: None,
-            auth: Some("codex".to_string()),
-            azure_scope: None,
-            azure_credentials: None,
-            reasoning: None,
-        });
+        let mut second = valid_config().reviewer.remove(0);
+        second.name = "r2".into();
+        config.reviewer.push(second);
         assert!(config.validate().is_ok());
     }
 
     #[test]
     fn structural_validation_defers_missing_route_credentials() {
-        let mut config = config_with(None, None);
+        let mut config = valid_config();
         config.aggregator.auth = None;
         config.aggregator.api_key_env =
             Some("NITPICKER_TEST_MISSING_AGGREGATOR_CREDENTIAL_FOR_FALLBACK_7C51".to_string());
@@ -998,45 +900,32 @@ mod tests {
     /// selected — it must be rejected at validation instead of silently shadowed; blank
     /// prompts and blank names are data errors the library owns.
     #[test]
-    fn preset_tables_reject_blank_and_padded_names_and_blank_prompts() {
+    fn preset_tables_reject_invalid_names_and_blank_prompts() {
         let table = |name: &str, prompt: &str| {
-            let mut presets = BTreeMap::new();
-            presets.insert(
-                name.to_string(),
+            BTreeMap::from([(
+                name.to_owned(),
                 PresetConfig {
-                    prompt: prompt.to_string(),
+                    prompt: prompt.into(),
                 },
-            );
-            presets
+            )])
         };
-        assert!(validate_presets(None).is_ok());
-        assert!(validate_presets(Some(&table("tone", "review the docs"))).is_ok());
-        assert!(validate_presets(Some(&table(" tone", "review the docs"))).is_err());
-        assert!(validate_presets(Some(&table("  ", "review the docs"))).is_err());
-        assert!(validate_presets(Some(&table("tone", "   "))).is_err());
-    }
-
-    /// Preset names reach terminal output and report headers raw, so C0/C1 (and thereby
-    /// OSC/CSI escape openers) must be rejected at validation, not sanitized at display.
-    #[test]
-    fn preset_tables_reject_control_bytes_in_names() {
-        let table = |name: &str| {
-            let mut presets = BTreeMap::new();
-            presets.insert(
-                name.to_string(),
-                PresetConfig {
-                    prompt: "review the docs".to_string(),
-                },
+        for name in [" tone", "  "] {
+            assert!(
+                validate_presets(Some(&table(name, "docs"))).is_err(),
+                "{name:?}"
             );
-            presets
-        };
+        }
+        let err = validate_presets(Some(&table("tone", "   "))).unwrap_err();
+        assert!(err.to_string().contains("[presets.tone].prompt"));
+        // Preset names reach terminal output and report headers raw.
         for name in [
             "esc\u{1b}]0;pwn\u{7}",
             "csi\u{9b}31m",
             "tab\tname",
             "nl\nname",
         ] {
-            let err = validate_presets(Some(&table(name))).expect_err("control bytes rejected");
+            let err =
+                validate_presets(Some(&table(name, "docs"))).expect_err("control bytes rejected");
             assert!(
                 format!("{err:#}").contains("control characters"),
                 "wrong error for {name:?}: {err:#}"

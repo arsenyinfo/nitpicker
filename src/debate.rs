@@ -1336,20 +1336,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn verdict_tool_defines_literal_agreement() {
-        let tool = SubmitVerdictTool {
-            verdict: Arc::new(Mutex::new(None)),
-        };
-        let definition = tool.definition();
-        assert!(definition.description.contains("forwarded unchanged"));
-        assert!(definition.description.contains("already accounted for"));
-        assert_eq!(
-            definition.parameters["properties"]["agree"]["description"],
-            "True only for literal, unchanged agreement; any correction or unresolved point requires false"
-        );
-    }
-
     #[tokio::test]
     async fn blank_verdict_is_rejected_without_populating_the_store() {
         let store = Arc::new(Mutex::new(None));

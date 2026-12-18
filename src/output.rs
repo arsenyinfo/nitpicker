@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn ok_envelope_serializes_usage_block() {
+    fn ok_envelope_serializes_usage_and_preset_coverage() {
         let mut report = UsageReport::default();
         report.add(usage_of(120_000, 8_000, 96_000, 12_000), 6);
         let envelope = PrReviewOutput {
@@ -429,17 +429,27 @@ mod tests {
             pr: None,
             mode: None,
             models: None,
-            presets: None,
-            degraded: None,
-            coverage: None,
+            presets: Some(vec!["security".into(), "tone".into()]),
+            degraded: Some(true),
+            coverage: Some(vec![
+                PresetCoverage {
+                    preset: "security".to_string(),
+                    attempted: 2,
+                    succeeded: 1,
+                },
+                PresetCoverage {
+                    preset: "tone".to_string(),
+                    attempted: 2,
+                    succeeded: 0,
+                },
+            ]),
             report_markdown: None,
             usage: Some(report),
             comment_posted: false,
             duration_ms: 1,
             error: None,
         };
-        let json: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+        let json = serde_json::to_value(envelope).unwrap();
         assert_eq!(json["usage"]["input_tokens"], 120000);
         assert_eq!(json["usage"]["output_tokens"], 8000);
         // schema v1 consumers may rely on this identity; the cache keys are additive
@@ -447,58 +457,22 @@ mod tests {
         assert_eq!(json["usage"]["cached_input_tokens"], 96000);
         assert_eq!(json["usage"]["cache_creation_input_tokens"], 12000);
         assert_eq!(json["usage"]["subagents_spawned"], 6);
-    }
-
-    #[test]
-    fn error_envelope_omits_usage() {
-        let envelope = PrReviewOutput::error("boom".to_string(), 1);
-        let json: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
-        assert!(
-            json.get("usage").is_none(),
-            "usage must be omitted on error"
-        );
-    }
-
-    /// `presets` is present iff the run succeeded: every error envelope omits the key
-    /// entirely (not `null`), including failures after resolution.
-    #[test]
-    fn presets_key_is_success_only() {
-        let error_json: serde_json::Value = serde_json::from_str(
-            &serde_json::to_string(&PrReviewOutput::error("boom".to_string(), 1)).unwrap(),
-        )
-        .unwrap();
-        assert!(error_json.get("presets").is_none());
-        assert!(error_json.get("degraded").is_none());
-        assert!(error_json.get("coverage").is_none());
-
-        let mut ok = PrReviewOutput::error("unused".to_string(), 1);
-        ok.status = Status::Ok;
-        ok.error = None;
-        ok.presets = Some(vec!["security".to_string(), "tone".to_string()]);
-        ok.degraded = Some(true);
-        ok.coverage = Some(vec![
-            PresetCoverage {
-                preset: "security".to_string(),
-                attempted: 2,
-                succeeded: 1,
-            },
-            PresetCoverage {
-                preset: "tone".to_string(),
-                attempted: 2,
-                succeeded: 0,
-            },
-        ]);
-        let ok_json: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
-        assert_eq!(ok_json["presets"], serde_json::json!(["security", "tone"]));
-        assert_eq!(ok_json["degraded"], serde_json::json!(true));
+        assert_eq!(json["presets"], serde_json::json!(["security", "tone"]));
+        assert_eq!(json["degraded"], true);
         assert_eq!(
-            ok_json["coverage"],
+            json["coverage"],
             serde_json::json!([
                 {"preset": "security", "attempted": 2, "succeeded": 1},
                 {"preset": "tone", "attempted": 2, "succeeded": 0},
             ])
         );
+    }
+
+    #[test]
+    fn error_envelope_omits_success_fields() {
+        let json = serde_json::to_value(PrReviewOutput::error("boom".into(), 1)).unwrap();
+        for key in ["usage", "presets", "degraded", "coverage"] {
+            assert!(json.get(key).is_none(), "{key} must be omitted on error");
+        }
     }
 }

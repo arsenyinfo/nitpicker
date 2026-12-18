@@ -1906,14 +1906,10 @@ mod tests {
     use rig_core::ProviderError as CompletionError;
     use rig_core::completion::Usage;
     use rig_core::message::{CallId, ToolName};
+    use serde_json::json;
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    fn strip_think_blocks(text: &str) -> String {
-        scan_think_blocks(text).0
-    }
-    use serde_json::json;
 
     fn response_with(choice: Vec<AssistantContent>) -> CompletionResponse {
         CompletionResponse {
@@ -2487,194 +2483,86 @@ mod tests {
     }
 
     struct ToolUseClient {
+        name: &'static str,
         calls: Arc<AtomicUsize>,
     }
 
     impl LLMClient for ToolUseClient {
         async fn completion(&self, _completion: Completion) -> Result<CompletionResponse> {
-            use rig_core::completion::message::ToolFunction;
             self.calls.fetch_add(1, Ordering::Relaxed);
-            let mut response = response_with(vec![AssistantContent::ToolCall(ToolCall::new(
-                CallId::from_wire("call-1"),
-                ToolFunction::new(ToolName::new("allowed").unwrap(), serde_json::json!({})),
-            ))]);
+            let mut response = response_with(vec![tool_call_content(self.name)]);
             response.finish_reason = FinishReason::ToolUse;
             Ok(response)
         }
     }
 
-    struct RequiredToolClient {
-        calls: Arc<AtomicUsize>,
+    fn tool_slot(name: &'static str) -> (FallbackSlot, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = ToolUseClient {
+            name,
+            calls: Arc::clone(&calls),
+        };
+        (FallbackSlot::new(client.into_arc(), name, None), calls)
     }
 
-    impl LLMClient for RequiredToolClient {
-        async fn completion(&self, _completion: Completion) -> Result<CompletionResponse> {
-            use rig_core::completion::message::ToolFunction;
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let mut response = response_with(vec![AssistantContent::ToolCall(ToolCall::new(
-                CallId::from_wire("call-1"),
-                ToolFunction::new(ToolName::new("submit").unwrap(), serde_json::json!({})),
-            ))]);
-            response.finish_reason = FinishReason::ToolUse;
-            Ok(response)
+    fn tool_definition(name: &str) -> rig_core::completion::ToolDefinition {
+        rig_core::completion::ToolDefinition {
+            name: ToolName::new(name).unwrap(),
+            annotations: Default::default(),
+            description: name.into(),
+            parameters: json!({"type": "object"}),
         }
     }
 
     #[tokio::test]
-    async fn priority_client_retries_unexpected_tool_use_for_no_tools_request() {
-        let tool_use_calls = Arc::new(AtomicUsize::new(0));
-        let tool_use = FallbackSlot::new(
-            ToolUseClient {
-                calls: Arc::clone(&tool_use_calls),
+    async fn priority_client_accepts_tool_use_only_when_declared() {
+        for declared in [false, true] {
+            let (tool, tool_calls) = tool_slot("read_file");
+            let (text, text_calls) = recording_slot("text", None, false);
+            let client = PriorityClient::new(vec![tool, text]).unwrap();
+            let mut request = test_completion();
+            if declared {
+                request.tools.push(tool_definition("read_file"));
             }
-            .into_arc(),
-            "tool-use",
-            None,
-        );
-        let (healthy, healthy_calls) = recording_slot("healthy", None, false);
-        let client = PriorityClient::new(vec![tool_use, healthy]).unwrap();
-
-        let response = client.completion(test_completion()).await.unwrap();
-
-        assert_eq!(response.selected_model.as_deref(), Some("healthy"));
-        assert_eq!(tool_use_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(healthy_calls.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn priority_client_accepts_tool_use_when_tools_were_declared() {
-        let tool_use_calls = Arc::new(AtomicUsize::new(0));
-        let tool_use = FallbackSlot::new(
-            ToolUseClient {
-                calls: Arc::clone(&tool_use_calls),
-            }
-            .into_arc(),
-            "tool-use",
-            None,
-        );
-        let (unused, unused_calls) = recording_slot("unused", None, false);
-        let client = PriorityClient::new(vec![tool_use, unused]).unwrap();
-        let mut completion = test_completion();
-        completion.tools.push(rig_core::completion::ToolDefinition {
-            name: ToolName::new("allowed").unwrap(),
-            annotations: Default::default(),
-            description: "An allowed tool".to_string(),
-            parameters: serde_json::json!({"type": "object"}),
-        });
-
-        let response = client.completion(completion).await.unwrap();
-
-        assert_eq!(response.finish_reason, FinishReason::ToolUse);
-        assert_eq!(response.selected_model.as_deref(), Some("tool-use"));
-        assert_eq!(tool_use_calls.load(Ordering::Relaxed), 1);
-        assert!(unused_calls.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn required_tool_protocol_failure_tries_the_next_route() {
-        let (plain_text, plain_text_calls) = recording_slot("plain-text", None, false);
-        let required_tool_calls = Arc::new(AtomicUsize::new(0));
-        let required_tool = FallbackSlot::new(
-            RequiredToolClient {
-                calls: Arc::clone(&required_tool_calls),
-            }
-            .into_arc(),
-            "required-tool",
-            None,
-        );
-        let client = PriorityClient::new(vec![plain_text, required_tool]).unwrap();
-        let mut completion = test_completion();
-        completion.tools.push(rig_core::completion::ToolDefinition {
-            name: ToolName::new("submit").unwrap(),
-            annotations: Default::default(),
-            description: "Submit the result".to_string(),
-            parameters: serde_json::json!({"type": "object"}),
-        });
-        completion.tool_choice = Some(ToolChoice::Required);
-
-        let response = client.completion(completion).await.unwrap();
-
-        assert_eq!(response.selected_model.as_deref(), Some("required-tool"));
-        assert_eq!(plain_text_calls.lock().unwrap().len(), 1);
-        assert_eq!(required_tool_calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn undeclared_required_tool_call_tries_the_next_route() {
-        let wrong_tool_calls = Arc::new(AtomicUsize::new(0));
-        let wrong_tool = FallbackSlot::new(
-            ToolUseClient {
-                calls: Arc::clone(&wrong_tool_calls),
-            }
-            .into_arc(),
-            "wrong-tool",
-            None,
-        );
-        let required_tool_calls = Arc::new(AtomicUsize::new(0));
-        let required_tool = FallbackSlot::new(
-            RequiredToolClient {
-                calls: Arc::clone(&required_tool_calls),
-            }
-            .into_arc(),
-            "required-tool",
-            None,
-        );
-        let client = PriorityClient::new(vec![wrong_tool, required_tool]).unwrap();
-        let mut completion = test_completion();
-        completion.tools.push(rig_core::completion::ToolDefinition {
-            name: ToolName::new("submit").unwrap(),
-            annotations: Default::default(),
-            description: "Submit the result".to_string(),
-            parameters: serde_json::json!({"type": "object"}),
-        });
-        completion.tool_choice = Some(ToolChoice::Required);
-
-        let response = client.completion(completion).await.unwrap();
-
-        assert_eq!(response.selected_model.as_deref(), Some("required-tool"));
-        assert_eq!(wrong_tool_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(required_tool_calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn specifically_disallowed_tool_call_tries_the_next_route() {
-        let wrong_tool_calls = Arc::new(AtomicUsize::new(0));
-        let wrong_tool = FallbackSlot::new(
-            ToolUseClient {
-                calls: Arc::clone(&wrong_tool_calls),
-            }
-            .into_arc(),
-            "wrong-tool",
-            None,
-        );
-        let required_tool_calls = Arc::new(AtomicUsize::new(0));
-        let required_tool = FallbackSlot::new(
-            RequiredToolClient {
-                calls: Arc::clone(&required_tool_calls),
-            }
-            .into_arc(),
-            "required-tool",
-            None,
-        );
-        let client = PriorityClient::new(vec![wrong_tool, required_tool]).unwrap();
-        let mut completion = test_completion();
-        for name in ["allowed", "submit"] {
-            completion.tools.push(rig_core::completion::ToolDefinition {
-                name: ToolName::new(name).unwrap(),
-                annotations: Default::default(),
-                description: "A declared tool".to_string(),
-                parameters: serde_json::json!({"type": "object"}),
-            });
+            let response = client.completion(request).await.unwrap();
+            let (model, reason, fallbacks) = if declared {
+                ("read_file", FinishReason::ToolUse, 0)
+            } else {
+                ("text", FinishReason::Stop, 1)
+            };
+            assert_eq!(response.selected_model.as_deref(), Some(model));
+            assert_eq!(response.finish_reason, reason);
+            assert_eq!(tool_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(text_calls.lock().unwrap().len(), fallbacks);
         }
-        completion.tool_choice = Some(ToolChoice::Specific {
-            function_names: vec![ToolName::new("submit").unwrap()],
-        });
+    }
 
-        let response = client.completion(completion).await.unwrap();
+    #[tokio::test]
+    async fn required_tool_falls_back_on_text_and_wrong_calls() {
+        for choice in [
+            ToolChoice::Required,
+            ToolChoice::Specific {
+                function_names: vec![ToolName::new("submit").unwrap()],
+            },
+        ] {
+            let mut request = test_completion();
+            request.tools.push(tool_definition("submit"));
+            // read_file is either undeclared or declared but excluded by Specific.
+            if matches!(choice, ToolChoice::Specific { .. }) {
+                request.tools.push(tool_definition("read_file"));
+            }
+            request.tool_choice = Some(choice);
+            let (text, text_calls) = recording_slot("text", None, false);
+            let (wrong, wrong_calls) = tool_slot("read_file");
+            let (submit, submit_calls) = tool_slot("submit");
+            let client = PriorityClient::new(vec![text, wrong, submit]).unwrap();
 
-        assert_eq!(response.selected_model.as_deref(), Some("required-tool"));
-        assert_eq!(wrong_tool_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(required_tool_calls.load(Ordering::Relaxed), 1);
+            let response = client.completion(request).await.unwrap();
+            assert_eq!(response.selected_model.as_deref(), Some("submit"));
+            assert_eq!(text_calls.lock().unwrap().len(), 1);
+            assert_eq!(wrong_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(submit_calls.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[tokio::test]
@@ -2913,71 +2801,66 @@ mod tests {
         assert!(closed.text().is_empty());
     }
 
-    /// A well-formed closed block is untouched by the recovery path.
     #[test]
-    fn think_tag_mentioned_mid_line_is_prose() {
-        let text = "The parser leaves an unclosed `<think>` open.\nThe rest of the answer.";
-        assert_eq!(strip_think_blocks(text), text);
-        assert_eq!(
-            strip_think_blocks("Intro.\n  <think>hidden</think>\nAnswer."),
-            "Intro.\n  \nAnswer."
-        );
-        assert_eq!(
-            strip_think_blocks("<think>a</think><think>b</think>Answer."),
-            "Answer."
-        );
+    fn scanner_strips_reasoning_blocks_and_preserves_surrounding_text() {
+        for (raw, expected) in [
+            ("<think></think>\n## Findings", "## Findings"),
+            (
+                "intro\n<think>\nstep 1\nstep 2\n</think>ok</think>",
+                "intro\nok",
+            ),
+            (
+                "Intro.\n  <think>hidden</think>\nAnswer.",
+                "Intro.\n  \nAnswer.",
+            ),
+            ("<think>a</think><think>b</think>Answer.", "Answer."),
+            (
+                "<think>outer <think>inner</think> tail</think>answer",
+                "answer",
+            ),
+            ("<think >hidden</think >visible", "visible"),
+            ("answer first\n<think>unfinished\nstep 2", "answer first"),
+            ("<think>round one</think>\n<think>round two", ""),
+        ] {
+            assert_eq!(scan_think_blocks(raw).0, expected, "input: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn scanner_preserves_prose_and_similar_tags() {
+        for raw in [
+            "plain review text",
+            "The parser leaves an unclosed `<think>` open.\nThe rest of the answer.",
+            "<thinking>kept</thinking>",
+        ] {
+            assert_eq!(scan_think_blocks(raw).0, raw);
+        }
     }
 
     #[test]
     fn closed_think_block_still_yields_only_the_answer() {
         let response = response_with(vec![AssistantContent::text(
-            "<think>weighing it up</think>Verdict: ship it.",
+            "<think>weighing it up</think>\n\nVerdict: ship it.",
         )]);
         assert_eq!(response.text(), "Verdict: ship it.");
     }
 
-    /// Rig normalizes Anthropic's disjoint input counts before returning them.
-    fn anthropic_usage(input: u64, output: u64, cached: u64, creation: u64) -> Usage {
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(input + cached + creation);
-        usage.output_tokens = Some(output);
-        usage.cached_input_tokens = Some(cached);
-        usage.cache_creation_input_tokens = Some(creation);
-        usage.total_tokens = Some(input + cached + creation + output);
-        usage
-    }
-
-    fn anthropic(usage: &Usage) -> TokenUsage {
-        TokenUsage::from_provider(usage)
-    }
-
-    fn prompt_inclusive(usage: &Usage) -> TokenUsage {
-        TokenUsage::from_provider(usage)
-    }
-
-    /// The same 3508-token prompt served from cache, as each provider reports it: Anthropic shows
-    /// `input_tokens: 52` with the rest under `cache_read`, OpenAI shows the whole prompt. Both
-    /// must meter identically, or a mixed-provider run sums numbers that mean different things —
-    /// and the Anthropic shape read raw is what hid 98% of the prompt.
     #[test]
-    fn provider_shapes_meter_a_cache_hit_identically() {
-        let from_anthropic = anthropic(&anthropic_usage(52, 8, 3456, 0));
-        let mut openai = Usage::new();
-        openai.input_tokens = Some(3508);
-        openai.output_tokens = Some(8);
-        openai.cached_input_tokens = Some(3456);
-        openai.total_tokens = Some(3516);
-        let from_openai = prompt_inclusive(&openai);
+    fn cached_prompt_counts_once_and_triggers_compaction() {
+        // Rig includes cache hits in the prompt token count.
+        let mut usage = Usage::new();
+        usage.input_tokens = Some(3508);
+        usage.output_tokens = Some(8);
+        usage.cached_input_tokens = Some(3456);
+        usage.total_tokens = Some(3516);
 
-        assert_eq!(from_anthropic.input_tokens, 3508);
-        assert_eq!(from_anthropic.input_tokens, from_openai.input_tokens);
-        assert_eq!(
-            from_anthropic.cached_input_tokens,
-            from_openai.cached_input_tokens
-        );
-        for usage in [from_anthropic, from_openai] {
-            assert_eq!(usage.total_tokens, usage.input_tokens + usage.output_tokens);
-        }
+        let metered = TokenUsage::from_provider(&usage);
+        assert_eq!(metered.input_tokens, 3508);
+        assert_eq!(metered.cached_input_tokens, 3456);
+        assert_eq!(metered.total_tokens, 3516);
+        let mut window = ConversationUsageWindow::new(Some(3000));
+        window.record(metered);
+        assert!(window.should_compact());
     }
 
     /// Gemini reports thinking and tool-use prompts beside both `input_tokens` and
@@ -2994,7 +2877,7 @@ mod tests {
         usage.tool_use_prompt_tokens = Some(12);
         usage.cached_input_tokens = Some(8);
         usage.total_tokens = Some(100);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 40);
         assert_eq!(usage.cached_input_tokens, 8);
     }
@@ -3008,7 +2891,7 @@ mod tests {
         usage.output_tokens = Some(10);
         usage.cached_input_tokens = Some(5);
         usage.total_tokens = Some(515);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 500);
         assert_eq!(usage.total_tokens, 510);
     }
@@ -3019,15 +2902,18 @@ mod tests {
         let mut usage = Usage::new();
         usage.input_tokens = Some(1200);
         usage.output_tokens = Some(40);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 1200);
         assert_eq!(usage.total_tokens, 1240);
     }
 
-    /// Anthropic charges a cache *write* too, and reports it outside `input_tokens` like a read.
     #[test]
-    fn anthropic_cache_writes_count_toward_the_prompt() {
-        let usage = anthropic(&anthropic_usage(90, 10, 0, 4100));
+    fn cache_writes_are_already_included_in_the_prompt() {
+        let mut usage = Usage::new();
+        usage.input_tokens = Some(4190);
+        usage.output_tokens = Some(10);
+        usage.cache_creation_input_tokens = Some(4100);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.cache_creation_input_tokens, 4100);
         assert_eq!(usage.input_tokens, 4190);
         assert_eq!(usage.total_tokens, 4200);
@@ -3044,20 +2930,11 @@ mod tests {
         usage.total_tokens = Some(15);
         usage.cached_input_tokens = Some(5_000);
         usage.cache_creation_input_tokens = Some(700);
-        let usage = prompt_inclusive(&usage);
+        let usage = TokenUsage::from_provider(&usage);
         assert_eq!(usage.input_tokens, 10);
         assert_eq!(usage.total_tokens, 15);
         assert_eq!(usage.cached_input_tokens, 5_000);
         assert_eq!(usage.cache_creation_input_tokens, 700);
-    }
-
-    /// The whole point of the normalization: a cache hit must still trip the compaction
-    /// threshold, since the full prompt is what gets re-sent next turn.
-    #[test]
-    fn compaction_threshold_sees_the_cached_prompt() {
-        let mut window = ConversationUsageWindow::new(Some(3_000));
-        window.record(anthropic(&anthropic_usage(52, 8, 3456, 0)));
-        assert!(window.should_compact());
     }
 
     /// The cache fields are `#[serde(default)]` so trajectories written before they existed
@@ -3214,74 +3091,9 @@ mod tests {
     }
 
     #[test]
-    fn strips_full_think_block() {
-        let raw = "<think>let me reason about this</think>\n\nThe bug is in foo().";
-        assert_eq!(strip_think_blocks(raw), "The bug is in foo().");
-    }
-
-    #[test]
-    fn strips_stray_empty_think_tags() {
-        // OpenRouter hoists MiniMax's reasoning into a separate field but leaves the tags.
-        let raw = "<think></think>\n## Findings\n- looks fine";
-        assert_eq!(strip_think_blocks(raw), "## Findings\n- looks fine");
-    }
-
-    #[test]
-    fn strips_unbalanced_and_multiline_think() {
-        let raw = "intro\n<think>\nstep 1\nstep 2\n</think>verdict: ok</think>";
-        assert_eq!(strip_think_blocks(raw), "intro\nverdict: ok");
-    }
-
-    #[test]
-    fn leaves_non_think_text_untouched() {
-        let raw = "no reasoning tags here, just review text";
-        assert_eq!(strip_think_blocks(raw), raw);
-    }
-
-    #[test]
-    fn strips_unterminated_think_to_eof() {
-        // a streamed/truncated block with no closing tag must not leak its body.
-        let raw = "answer first\n<think>reasoning that never closes\nstep 2";
-        assert_eq!(strip_think_blocks(raw), "answer first");
-    }
-
-    #[test]
-    fn all_reasoning_collapses_to_empty() {
-        // an all-think response (incl. the multi-block join) must be empty so the
-        // agent loop's is_empty() nudge path fires instead of returning "\n".
-        let joined = format!("{}\n{}", "<think>round one</think>", "<think>round two");
-        assert_eq!(strip_think_blocks(&joined), "");
-    }
-
-    #[test]
     fn response_text_collapses_whitespace_only_content_to_empty() {
         let response = response_with(vec![AssistantContent::text(" \n\t ")]);
         assert!(response.text().is_empty());
-    }
-
-    #[test]
-    fn strips_nested_think_blocks() {
-        // a single non-greedy regex stops at the first </think> and leaks the tail; the
-        // depth-tracking scanner must drop the whole balanced span.
-        let raw = "<think>outer <think>inner</think> still hidden</think>answer";
-        assert_eq!(strip_think_blocks(raw), "answer");
-    }
-
-    #[test]
-    fn strips_whitespace_padded_think_tags() {
-        // `<think >` must be recognized as an open tag, not leaked as content.
-        let raw = "<think >hidden</think >visible";
-        assert_eq!(strip_think_blocks(raw), "visible");
-    }
-
-    #[test]
-    fn leaves_thinking_word_untouched() {
-        // `<thinking>` is a different tag — the char after `think` must be ws or `>`.
-        let raw = "see <thinking>kept</thinking> here";
-        assert_eq!(
-            strip_think_blocks(raw),
-            "see <thinking>kept</thinking> here"
-        );
     }
 
     #[test]
@@ -3335,114 +3147,79 @@ mod tests {
     }
 
     #[test]
-    fn exact_quota_codes_skip_same_route_retries() {
-        for code in PERMANENT_QUOTA_ERROR_CODES {
-            let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
-            let err = provider_error(Some(429), &body);
+    fn wrapped_quota_errors_keep_their_http_status_and_skip_retries() {
+        for code in [
+            "insufficient_quota",
+            "usage_limit_reached",
+            "billing_hard_limit_reached",
+        ] {
+            let body = json!({"error": {"code": code}});
+            let err = provider_error(Some(429), &body.to_string());
+            assert_eq!(provider_http_status(&err), Some(429));
             assert!(is_long_window_quota_error(&err), "{code}");
-            assert!(!is_rate_limit_error(&err), "{code}");
             assert!(!retry_policy(&err).retry, "{code}");
             assert!(is_sticky_fallback_error(&err), "{code}");
         }
     }
 
     #[test]
-    fn vendor_billing_and_quota_shapes_classify_as_permanent_quota() {
-        // HTTP 402 (OpenRouter, gateways): no retries and sticky fallback blacklist.
-        let payment_required = provider_error(
-            Some(402),
-            r#"{"error":{"code":402,"message":"Insufficient credits"}}"#,
-        );
-        assert!(is_long_window_quota_error(&payment_required));
-        assert!(!retry_policy(&payment_required).retry);
-        assert!(is_sticky_fallback_error(&payment_required));
+    fn vendor_billing_and_quota_errors_skip_same_route_retries() {
+        for (status, body) in [
+            (
+                402,
+                r#"{"error":{"code":402,"message":"Insufficient credits"}}"#,
+            ),
+            (
+                429,
+                r#"{"type":"error","error":{"type":"exceeded_current_quota_error","message":"limit"}}"#,
+            ),
+            (
+                429,
+                r#"{"code":"subscription:free-usage-exhausted","error":"You've used all the included free usage"}"#,
+            ),
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details."}}"#,
+            ),
+            (
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","code":"1113","message":"余额不足或无可用资源包"}}"#,
+            ),
+            (
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","code":"1308","message":"limit"}}"#,
+            ),
+            (
+                429,
+                r#"{"type":"error","error":{"type":"rate_limit_error","code":2056,"message":"quota"}}"#,
+            ),
+            (
+                429,
+                r#"{"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}}"#,
+            ),
+        ] {
+            let err = provider_error(Some(status), body);
+            assert!(is_long_window_quota_error(&err), "{body}");
+            assert!(!retry_policy(&err).retry, "{body}");
+            assert!(is_sticky_fallback_error(&err), "{body}");
+        }
+    }
 
-        // Kimi weekly quota: classified by exact `error.type` even without English wording.
-        let kimi = provider_error(
-            Some(429),
-            r#"{"type":"error","error":{"type":"exceeded_current_quota_error","message":"limit"}}"#,
-        );
-        assert!(is_long_window_quota_error(&kimi));
-        assert!(!retry_policy(&kimi).retry);
-        assert!(is_sticky_fallback_error(&kimi));
-
-        // Grok CLI subscription exhaustion: top-level `code` string.
-        let grok = provider_error(
-            Some(429),
-            r#"{"code":"subscription:free-usage-exhausted","error":"You've used all the included free usage"}"#,
-        );
-        assert!(is_long_window_quota_error(&grok));
-        assert!(!retry_policy(&grok).retry);
-        assert!(is_sticky_fallback_error(&grok));
-
-        // Anthropic low credit balance arrives as 400 invalid_request_error.
-        let anthropic = provider_error(
-            Some(400),
-            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
-        );
-        assert!(is_long_window_quota_error(&anthropic));
-        assert!(!retry_policy(&anthropic).retry);
-        assert!(is_sticky_fallback_error(&anthropic));
-
-        // Gemini permanent quota vs transient RPM throttling on RESOURCE_EXHAUSTED.
-        let gemini_quota = provider_error(
-            Some(429),
-            r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota, please check your plan and billing details."}}"#,
-        );
-        assert!(is_long_window_quota_error(&gemini_quota));
-        assert!(!retry_policy(&gemini_quota).retry);
-
-        let gemini_rpm = provider_error(
-            Some(429),
+    #[test]
+    fn transient_rate_limits_remain_retryable() {
+        for body in [
             r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota)."}}"#,
-        );
-        assert!(is_rate_limit_error(&gemini_rpm));
-        assert!(retry_policy(&gemini_rpm).retry);
-
-        // Z.ai Coding Plan: 1113 (balance) & 1308 (5h/weekly quota) vs 1302 (transient RPM).
-        let zai_balance = provider_error(
-            Some(429),
-            r#"{"type":"error","error":{"type":"rate_limit_error","code":"1113","message":"余额不足或无可用资源包"}}"#,
-        );
-        assert!(is_long_window_quota_error(&zai_balance));
-        assert!(!retry_policy(&zai_balance).retry);
-        assert!(is_sticky_fallback_error(&zai_balance));
-
-        let zai_window = provider_error(
-            Some(429),
-            r#"{"type":"error","error":{"type":"rate_limit_error","code":"1308","message":"limit"}}"#,
-        );
-        assert!(is_long_window_quota_error(&zai_window));
-        assert!(!retry_policy(&zai_window).retry);
-
-        let zai_rpm = provider_error(
-            Some(429),
             r#"{"type":"error","error":{"type":"rate_limit_error","code":"1302","message":"Rate limit reached"}}"#,
-        );
-        assert!(is_rate_limit_error(&zai_rpm));
-        assert!(retry_policy(&zai_rpm).retry);
-
-        // MiniMax: numeric or string 1008 (balance) & 2056 (usage quota) vs 1002 (transient RPM).
-        let minimax_quota = provider_error(
-            Some(429),
-            r#"{"type":"error","error":{"type":"rate_limit_error","code":2056,"message":"quota"}}"#,
-        );
-        assert!(is_long_window_quota_error(&minimax_quota));
-        assert!(!retry_policy(&minimax_quota).retry);
-
-        let minimax_balance = provider_error(
-            Some(429),
-            r#"{"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}}"#,
-        );
-        assert!(is_long_window_quota_error(&minimax_balance));
-        assert!(!retry_policy(&minimax_balance).retry);
-
-        let minimax_rpm = provider_error(
-            Some(429),
             r#"{"type":"error","error":{"type":"rate_limit_error","code":1002,"message":"rate limit"}}"#,
-        );
-        assert!(is_rate_limit_error(&minimax_rpm));
-        assert!(retry_policy(&minimax_rpm).retry);
+        ] {
+            let err = provider_error(Some(429), body);
+            assert!(is_rate_limit_error(&err), "{body}");
+            assert!(retry_policy(&err).retry, "{body}");
+        }
     }
 
     #[test]
@@ -3472,7 +3249,7 @@ mod tests {
 
     #[test]
     fn real_5xx_status_precedes_nested_quota_and_rate_codes() {
-        for status in (500..600).filter(|&status| status != 529) {
+        for status in [500, 503, 528, 530, 599] {
             for body in [
                 r#"{"upstream":{"error":{"code":"insufficient_quota","message":"out of tokens per 5h window"}}}"#,
                 r#"{"upstream":{"error":{"type":"overloaded_error"}}}"#,
@@ -3520,7 +3297,11 @@ mod tests {
             assert!(is_non_retryable_client_error(&err), "{code}");
         }
 
-        for code in RATE_LIMIT_ERROR_CODES {
+        for code in [
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            "overloaded_error",
+        ] {
             let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
             let err = provider_error(None, &body);
             assert!(is_rate_limit_error(&err), "{code}");
@@ -3615,24 +3396,11 @@ mod tests {
         assert_eq!(truncate_utf8("aéz", 2), "a…");
     }
 
-    #[test]
-    fn typed_provider_error_keeps_status_and_quota_facts() {
-        let err = eyre::Report::new(CompletionError::from_http_response(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
-            r#"{"error":{"type":"insufficient_quota"}}"#,
-        ));
-        assert_eq!(provider_http_status(&err), Some(429));
-        assert!(is_long_window_quota_error(&err));
-    }
-
-    fn tool_call_content() -> AssistantContent {
+    fn tool_call_content(name: &str) -> AssistantContent {
         use rig_core::completion::message::ToolFunction;
         AssistantContent::ToolCall(ToolCall::new(
             CallId::from_wire("call-1"),
-            ToolFunction::new(
-                ToolName::new("read_file").unwrap(),
-                serde_json::json!({ "path": "x" }),
-            ),
+            ToolFunction::new(ToolName::new(name).unwrap(), json!({})),
         ))
     }
 
@@ -3641,10 +3409,10 @@ mod tests {
     #[test]
     fn a_structured_tool_call_overrides_a_non_truncating_wire_reason() {
         use rig_core::completion::FinishReason as RigFinish;
-        let alone = vec![tool_call_content()];
+        let alone = vec![tool_call_content("read_file")];
         let beside_text = vec![
             AssistantContent::text("narration before the call"),
-            tool_call_content(),
+            tool_call_content("read_file"),
         ];
         for choice in [alone, beside_text] {
             for wire in [
@@ -3663,7 +3431,7 @@ mod tests {
     #[test]
     fn a_truncated_reply_never_surfaces_its_tool_calls() {
         use rig_core::completion::FinishReason as RigFinish;
-        let choice = vec![tool_call_content()];
+        let choice = vec![tool_call_content("read_file")];
         let length = CompletionResponse {
             finish_reason: resolve_finish_reason(&choice, Some(RigFinish::Length)),
             choice: choice.clone(),

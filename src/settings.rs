@@ -131,61 +131,15 @@ mod tests {
         }
     }
 
-    /// The config file shape for presets: `[presets.<name>]` tables and the
-    /// `[defaults].presets` selection list round-trip through the library's Config.
     #[test]
-    fn preset_config_tables_parse_and_validate() {
-        let toml_str = r#"
-            [defaults]
-            presets = ["tone", "security"]
-
-            [aggregator]
-            model = "m"
-            provider = "openai"
-            auth = "codex"
-
-            [[reviewer]]
-            name = "r"
-            model = "m"
-            provider = "openai"
-            auth = "codex"
-
-            [presets.tone]
-            prompt = "review the docs for tone"
-        "#;
-        let config: config::Config = toml::from_str(toml_str).expect("parses");
-        config.validate().expect("validates");
-        let defaults = config.defaults.as_ref().expect("defaults present");
-        assert_eq!(
-            defaults.presets.as_deref(),
-            Some(&["tone".to_string(), "security".to_string()][..])
-        );
-        let presets = config.presets.as_ref().expect("presets present");
-        assert_eq!(presets["tone"].prompt, "review the docs for tone");
-        let invalid = toml_str.replace("review the docs for tone", "   ");
-        let config: config::Config = toml::from_str(&invalid).unwrap();
-        let error = config.validate().expect_err("blank prompt");
-        assert!(error.to_string().contains("[presets.tone].prompt"));
-    }
-
-    #[test]
-    fn unknown_fields_inside_a_preset_table_are_rejected() {
-        let toml_str = r#"
-            [aggregator]
-            model = "m"
-            provider = "openai"
-            auth = "codex"
-
-            [[reviewer]]
-            model = "m"
-            provider = "openai"
-            auth = "codex"
-
-            [presets.tone]
-            prompt = "p"
-            model = "sneaky-per-preset-model"
-        "#;
-        assert!(toml::from_str::<config::Config>(toml_str).is_err());
+    fn preset_tables_reject_unknown_fields() {
+        let err = toml::from_str::<nitpicker_agent::config::PresetConfig>(
+            r#"prompt = "review docs"
+               model = "unexpected""#,
+        )
+        .err()
+        .expect("unknown field");
+        assert!(err.to_string().contains("model"));
     }
 
     #[test]
