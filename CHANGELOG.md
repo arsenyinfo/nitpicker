@@ -6,6 +6,26 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-18
+
+`nitpicker-agent` 0.8.1
+
+### Changed
+
+- The `security` preset rubric asks the reviewer to verify that the change's security controls
+  still hold on each trust boundary, instead of framing the task as adversarial vulnerability
+  discovery. Some reviewer models refused the old wording outright, leaving the lane unreviewed.
+  The precision rules (concrete path, real trust boundary, no equivalent-authority findings) are
+  unchanged.
+- `nitpicker-agent`: a disallowed `git` subcommand error now lists the allowed subcommands and
+  names the substitute for `tag`/`branch` (`for-each-ref`) and `git grep` (the `grep` tool).
+
+### Fixed
+
+- `nitpicker-agent`: `grep`'s `file_glob` accepts `{a,b}` alternation and `[...]` classes, and
+  treats every other character literally. A brace glob such as `*.{ts,tsx}` used to fail as an
+  invalid regex.
+
 ## [0.11.6] - 2026-12-17
 
 `nitpicker-agent` 0.8.0

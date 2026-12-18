@@ -411,7 +411,7 @@ impl Tool for GrepTool {
                     },
                     "file_glob": {
                         "type": "string",
-                        "description": "Optional filename filter such as '*.rs'; matched against file names, not full paths."
+                        "description": "Optional filename glob such as '*.rs' or '*.{ts,tsx}'; matched against file names, not full paths."
                     }
                 },
                 "required": ["pattern"],
@@ -570,14 +570,41 @@ async fn search_file(
     Ok(())
 }
 
+/// Shell-style glob → anchored regex: `*`, `?`, `[...]` (with `[!...]` negation) and `{a,b}`
+/// alternation (nestable). Every other character is literal: models routinely send
+/// `*.{ts,tsx}`, and passing braces through made them a regex repetition quantifier.
 fn glob_to_regex(pattern: &str) -> Result<Regex> {
     let mut escaped = String::new();
-    for ch in pattern.chars() {
+    let mut brace_depth = 0usize;
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            '.' => escaped.push_str("\\."),
             '*' => escaped.push_str(".*"),
             '?' => escaped.push('.'),
-            other => escaped.push(other),
+            '{' => {
+                brace_depth += 1;
+                escaped.push_str("(?:");
+            }
+            '}' if brace_depth > 0 => {
+                brace_depth -= 1;
+                escaped.push(')');
+            }
+            ',' if brace_depth > 0 => escaped.push('|'),
+            '[' => {
+                escaped.push('[');
+                if chars.next_if_eq(&'!').is_some() {
+                    escaped.push('^');
+                }
+                for class_ch in chars.by_ref() {
+                    match class_ch {
+                        ']' => break,
+                        '\\' | '[' => escaped.push_str(&regex::escape(&class_ch.to_string())),
+                        other => escaped.push(other),
+                    }
+                }
+                escaped.push(']');
+            }
+            other => escaped.push_str(&regex::escape(&other.to_string())),
         }
     }
     Regex::new(&format!("^{}$", escaped))
@@ -663,7 +690,19 @@ impl Tool for GitTool {
                 eyre::bail!("empty git command");
             };
             if !ALLOWED_GIT_SUBCOMMANDS.contains(subcommand) {
-                eyre::bail!("git subcommand '{subcommand}' not allowed");
+                // The schema already steers away from these, yet models keep reaching for them;
+                // naming the substitute in the error saves the extra exploratory turn.
+                let hint = match *subcommand {
+                    "branch" | "tag" => {
+                        " For ref queries use `for-each-ref` (e.g. `for-each-ref --contains <sha> refs/tags/`)."
+                    }
+                    "grep" => " To search file contents use the `grep` tool.",
+                    _ => "",
+                };
+                eyre::bail!(
+                    "git subcommand '{subcommand}' not allowed. Allowed: {}.{hint}",
+                    ALLOWED_GIT_SUBCOMMANDS.join(", ")
+                );
             }
             if let Err(msg) = ensure_readonly_git(subcommand, rest) {
                 eyre::bail!(msg);
@@ -948,6 +987,25 @@ mod tests {
                 .unwrap();
             assert_eq!(results.len(), 1, "{pattern}: {why}");
         }
+    }
+
+    #[test]
+    fn file_glob_supports_shell_syntax_and_keeps_other_chars_literal() {
+        for (glob, name, expected) in [
+            ("*.{ts,tsx}", "a.tsx", true),
+            ("*.{ts,tsx}", "a.json", false),
+            ("{Cargo,pkg/{a,b}}.toml", "pkg/b.toml", true),
+            ("*.[ch]", "x.h", true),
+            ("*.[!ch]", "x.h", false),
+            ("a+b(1).rs", "a+b(1).rs", true),
+            ("a+b(1).rs", "aab1.rs", false),
+            ("file?.rs", "file1.rs", true),
+            ("x}.rs", "x}.rs", true),
+        ] {
+            let regex = super::glob_to_regex(glob).unwrap();
+            assert_eq!(regex.is_match(name), expected, "{glob} vs {name}");
+        }
+        assert!(super::glob_to_regex("*.{ts").is_err());
     }
 
     #[tokio::test]
