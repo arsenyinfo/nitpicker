@@ -478,7 +478,8 @@ pub struct DebateOptions<'a> {
 
 pub struct DebateOutcome {
     pub report: String,
-    pub transcript_path: std::path::PathBuf,
+    /// Present only when a verbose run managed to save one.
+    pub transcript_path: Option<PathBuf>,
     pub usage: UsageReport,
     /// At least one turn failed; the report is synthesized from a partial dialogue. Surfaced as
     /// exit code 3 in the default-review/`ask`/`pr` CLI arms.
@@ -780,9 +781,15 @@ async fn run_debate_inner(
             max_rounds,
         );
         transcript.push_str(&format!("---\n\n## Meta-review\n\n{meta_text}\n"));
-        write_transcript(&transcript_stem(task.label(), ts, presets), &transcript)?
+        match write_transcript(&transcript_stem(task.label(), ts, presets), &transcript) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                warn!(error = ?err, "failed to save debate transcript");
+                None
+            }
+        }
     } else {
-        PathBuf::new()
+        None
     };
 
     let report = match &coverage {

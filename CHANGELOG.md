@@ -6,6 +6,14 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A finished report is no longer discarded when saving `aggregation.json` or the `--verbose`
+  debate transcript fails; the failure is logged as a warning.
+- `nitpicker-agent`: retry backoff is actually jittered on macOS. Its clock has microsecond
+  resolution, so every delay used to be exactly half the nominal one and parallel agents retried
+  in lockstep.
+
 ## [0.12.0] - 2026-12-18
 
 `nitpicker-agent` 0.8.1

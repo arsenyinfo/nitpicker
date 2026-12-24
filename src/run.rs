@@ -59,8 +59,13 @@ impl RunRecord<'_> {
         }
     }
 
-    pub(crate) async fn persist_success(self, model: String, text: String) -> Result<()> {
-        write(self.logger, success_record(self.base, model, text)).await
+    /// Best-effort too: the synthesis is already paid for, and losing its record must not
+    /// lose the report.
+    pub(crate) async fn persist_success(self, model: String, text: String) {
+        match write(self.logger, success_record(self.base, model, text)).await {
+            Ok(()) => {}
+            Err(write_err) => warn!(error = ?write_err, "failed to persist aggregation record"),
+        }
     }
 }
 
@@ -145,7 +150,7 @@ pub(crate) async fn synthesize(
             progress.finish_with_message("✓ done");
             let model = synthesis_model(&response, &configured_model);
             let text = response.text();
-            record.persist_success(model.clone(), text.clone()).await?;
+            record.persist_success(model.clone(), text.clone()).await;
             Ok(SynthesisOutput {
                 text,
                 model,
