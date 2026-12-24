@@ -1081,7 +1081,7 @@ async fn run_review_inner(
         .await?;
         (
             outcome.report,
-            std::path::PathBuf::new(),
+            None,
             outcome.usage,
             outcome.degraded,
             outcome.coverage,
@@ -1094,8 +1094,8 @@ async fn run_review_inner(
             if !args.no_comment {
                 post_comment(url_for_gh, repo, &format!("{report}{FOOTER}"))?;
             }
-            if verbose && !transcript_path.as_os_str().is_empty() {
-                eprintln!("\nTranscript saved to: {}", transcript_path.display());
+            if let Some(path) = &transcript_path {
+                eprintln!("\nTranscript saved to: {}", path.display());
             }
         }
         OutputFormat::Json => {

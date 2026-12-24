@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::field::Empty;
 use tracing::{Instrument, debug, info_span, warn};
@@ -1403,20 +1403,11 @@ fn is_sticky_fallback_error(err: &eyre::Report) -> bool {
 }
 
 fn jittered_backoff(attempt: usize, base_backoff_ms: u64, max_backoff_ms: u64) -> Duration {
+    use rand::RngExt;
     let exp = 2u64.saturating_pow((attempt - 1) as u32);
     let base = (base_backoff_ms * exp).min(max_backoff_ms);
-    let jitter = jitter_factor();
-    let jittered = (base as f64 * jitter).round() as u64;
+    let jittered = (base as f64 * rand::rng().random_range(0.5..1.5)).round() as u64;
     Duration::from_millis(jittered.max(1))
-}
-
-fn jitter_factor() -> f64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let scaled = (nanos % 1000) as f64 / 1000.0;
-    0.5 + scaled
 }
 
 /// OpenRouter fails a Gemini turn over between upstreams (Vertex, AI Studio), and each rejects
@@ -3459,6 +3450,20 @@ mod tests {
             ),
         ] {
             assert_eq!(resolve_finish_reason(&choice, wire), expected);
+        }
+    }
+
+    #[test]
+    fn backoff_is_jittered_around_the_capped_exponential() {
+        for (attempt, nominal_ms) in [(1, 1_000), (3, 4_000), (9, 5_000)] {
+            let delays: Vec<Duration> = (0..200)
+                .map(|_| jittered_backoff(attempt, 1_000, 5_000))
+                .collect();
+            let bounds =
+                Duration::from_millis(nominal_ms / 2)..=Duration::from_millis(nominal_ms * 3 / 2);
+            assert!(delays.iter().all(|delay| bounds.contains(delay)));
+            // agents throttled together must not all wake together
+            assert!(delays.iter().any(|delay| *delay != delays[0]));
         }
     }
 

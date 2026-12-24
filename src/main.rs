@@ -254,11 +254,8 @@ async fn dispatch(args: Args) -> Result<Exit> {
                 )
                 .await?;
                 output::print_markdown(&outcome.report);
-                if args.common.verbose {
-                    eprintln!(
-                        "\nTranscript saved to: {}",
-                        outcome.transcript_path.display()
-                    );
+                if let Some(path) = &outcome.transcript_path {
+                    eprintln!("\nTranscript saved to: {}", path.display());
                 }
                 return Ok(Exit::from_degraded(outcome.degraded));
             }
@@ -412,11 +409,8 @@ async fn dispatch(args: Args) -> Result<Exit> {
         )
         .await?;
         output::print_markdown(&outcome.report);
-        if args.common.verbose {
-            eprintln!(
-                "\nTranscript saved to: {}",
-                outcome.transcript_path.display()
-            );
+        if let Some(path) = &outcome.transcript_path {
+            eprintln!("\nTranscript saved to: {}", path.display());
         }
         Ok(Exit::from_degraded(outcome.degraded))
     } else {
