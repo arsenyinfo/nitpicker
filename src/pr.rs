@@ -1,6 +1,5 @@
-use crate::debate;
 use crate::prompts::{ReviewScope, RunTask};
-use crate::review;
+use crate::run::{RunMode, RunOptions, execute};
 use eyre::{Result, WrapErr};
 use nitpicker_agent::config::Config;
 use serde::Deserialize;
@@ -1071,7 +1070,7 @@ async fn run_review_inner(
     execution: PrReviewExecution,
     start: std::time::Instant,
 ) -> Result<bool> {
-    use crate::output::{OutputFormat, PrInfo, PrReviewOutput, ReviewMode, Status};
+    use crate::output::{OutputFormat, PrInfo, PrReviewOutput, Status};
 
     let repo = prepared.repo.as_path();
     let url_for_gh = prepared.url_for_gh.as_deref();
@@ -1099,71 +1098,34 @@ async fn run_review_inner(
     );
     let max_turns = config.max_turns(args.max_turns)?;
 
-    if use_alloy && args.no_debate {
-        eprintln!("warning: --alloy has no effect with --no-debate");
-    }
-    let debate = !args.no_debate && config.default_debate();
-    let (report, transcript_path, usage, degraded, coverage) = if debate {
-        let outcome = debate::run_debate(
-            repo,
-            &full_prompt,
-            config,
-            debate::DebateOptions {
-                max_rounds: args.rounds,
-                max_turns,
-                verbose,
-                task: RunTask::Review {
-                    scope: ReviewScope::Diff,
-                    presets,
-                },
-                alloy: use_alloy,
-                fallback: use_fallback,
-                format,
+    let mode = RunMode::resolve(config, args.no_debate, use_alloy, args.rounds)?;
+    let outcome = execute(
+        repo,
+        &full_prompt,
+        config,
+        RunOptions {
+            mode,
+            max_turns,
+            verbose,
+            task: RunTask::Review {
+                scope: ReviewScope::Diff,
+                presets,
             },
-        )
-        .await?;
-        (
-            outcome.report,
-            outcome.transcript_path,
-            outcome.usage,
-            outcome.degraded,
-            outcome.coverage,
-        )
-    } else {
-        let outcome = review::run_review(
-            repo,
-            &full_prompt,
-            config,
-            review::ReviewOptions {
-                max_turns,
-                verbose,
-                task: RunTask::Review {
-                    scope: ReviewScope::Diff,
-                    presets,
-                },
-                fallback: use_fallback,
-                format,
-            },
-        )
-        .await?;
-        (
-            outcome.report,
-            None,
-            outcome.usage,
-            outcome.degraded,
-            outcome.coverage,
-        )
-    };
+            alloy: use_alloy,
+            fallback: use_fallback,
+            format,
+        },
+    )
+    .await?;
+    let degraded = outcome.degraded;
 
     match format {
         OutputFormat::Text => {
-            crate::output::print_markdown(&report);
+            crate::output::print_markdown(&outcome.report);
             if !args.no_comment {
-                post_comment(url_for_gh, repo, &format!("{report}{FOOTER}"))?;
+                post_comment(url_for_gh, repo, &format!("{}{FOOTER}", outcome.report))?;
             }
-            if let Some(path) = &transcript_path {
-                eprintln!("\nTranscript saved to: {}", path.display());
-            }
+            outcome.print_transcript_path();
         }
         OutputFormat::Json => {
             // post the comment before emitting so its outcome is reflected in the
@@ -1171,13 +1133,15 @@ async fn run_review_inner(
             // posting failure is non-fatal here — the report itself succeeded.
             let comment_posted = match args.no_comment {
                 true => false,
-                false => match post_comment(url_for_gh, repo, &format!("{report}{FOOTER}")) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!("failed to post PR comment: {e:#}");
-                        false
+                false => {
+                    match post_comment(url_for_gh, repo, &format!("{}{FOOTER}", outcome.report)) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!("failed to post PR comment: {e:#}");
+                            false
+                        }
                     }
-                },
+                }
             };
             let envelope = PrReviewOutput {
                 schema_version: crate::output::SCHEMA_VERSION,
@@ -1191,19 +1155,16 @@ async fn run_review_inner(
                     // checkout. Fall back to the metadata oid if HEAD can't be resolved.
                     head_sha: get_head_commit(repo).unwrap_or_else(|_| meta.head_ref_oid.clone()),
                 }),
-                mode: Some(match debate {
-                    true => ReviewMode::Debate,
-                    false => ReviewMode::Parallel,
-                }),
+                mode: Some(mode.label()),
                 models: Some(crate::output::Models {
                     reviewers: config.reviewer.iter().map(|r| r.model.clone()).collect(),
                     aggregator: config.aggregator.model.clone(),
                 }),
                 presets: Some(presets.iter().map(|p| p.name.clone()).collect()),
                 degraded: Some(degraded),
-                coverage,
-                report_markdown: Some(report),
-                usage: Some(usage),
+                coverage: outcome.coverage,
+                report_markdown: Some(outcome.report),
+                usage: Some(outcome.usage),
                 comment_posted,
                 duration_ms: start.elapsed().as_millis() as u64,
                 error: None,

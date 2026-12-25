@@ -6,6 +6,11 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The warning that alloy has no effect also appears when debate is off in the config, not only with
+  `--no-debate`; `pr` reports a missing second reviewer with the same error as the other commands.
+
 ### Fixed
 
 - `nitpicker pr` compares against the PR's own base commit instead of the repository's default

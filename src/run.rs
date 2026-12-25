@@ -1,7 +1,11 @@
-//! Mechanics shared by the parallel review and debate orchestrators: session setup, the
-//! progress display, and the final synthesis completion with its aggregation record.
+//! The entry point for both run modes, and the mechanics their orchestrators share: session
+//! setup, the progress display, preset coverage, and the final synthesis completion with its
+//! aggregation record.
 
+use crate::output::{OutputFormat, PresetCoverage, UsageReport};
+use crate::presets::ReviewPreset;
 use crate::progress::ActiveProgressGuard;
+use crate::prompts::RunTask;
 use eyre::Result;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use nitpicker_agent::config::Config;
@@ -10,9 +14,155 @@ use nitpicker_agent::llm::{
 };
 use nitpicker_agent::session::{AggregationRecord, SessionLogger};
 use nitpicker_agent::tools::floor_char_boundary;
+use rig_core::completion::Message;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::{Instrument, info, warn};
+
+/// How a run investigates its task: actor/critic debate lanes, or independent parallel jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    Debate { max_rounds: usize },
+    Parallel,
+}
+
+impl RunMode {
+    /// Debate unless the flag or the config turns it off; it needs an actor and a critic.
+    pub(crate) fn resolve(
+        config: &Config,
+        no_debate: bool,
+        alloy: bool,
+        max_rounds: usize,
+    ) -> Result<Self> {
+        if no_debate || !config.default_debate() {
+            if alloy {
+                eprintln!("warning: alloy has no effect when debate is off");
+            }
+            return Ok(Self::Parallel);
+        }
+        if config.reviewer.len() < 2 {
+            eyre::bail!(
+                "debate mode requires at least 2 reviewers, found {} — add another reviewer or set debate = false in [defaults]",
+                config.reviewer.len()
+            );
+        }
+        Ok(Self::Debate { max_rounds })
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Debate { .. } => "debate",
+            Self::Parallel => "parallel",
+        }
+    }
+}
+
+pub(crate) struct RunOptions<'a> {
+    pub(crate) mode: RunMode,
+    pub(crate) max_turns: usize,
+    pub(crate) verbose: bool,
+    pub(crate) task: RunTask<'a>,
+    /// Debate only.
+    pub(crate) alloy: bool,
+    pub(crate) fallback: bool,
+    pub(crate) format: OutputFormat,
+}
+
+pub(crate) struct RunOutcome {
+    pub(crate) report: String,
+    /// Present only when a verbose debate managed to save one.
+    pub(crate) transcript_path: Option<PathBuf>,
+    pub(crate) usage: UsageReport,
+    /// At least one job or debate turn failed; the report is synthesized from the survivors.
+    /// Surfaced as exit code 3.
+    pub(crate) degraded: bool,
+    /// Per-preset job/lane counts in resolution order. `None` for Ask.
+    pub(crate) coverage: Option<Vec<PresetCoverage>>,
+}
+
+impl RunOutcome {
+    pub(crate) fn print_transcript_path(&self) {
+        if let Some(path) = &self.transcript_path {
+            eprintln!("\nTranscript saved to: {}", path.display());
+        }
+    }
+}
+
+pub(crate) async fn execute(
+    repo: &Path,
+    prompt: &str,
+    config: &Config,
+    opts: RunOptions<'_>,
+) -> Result<RunOutcome> {
+    let span = crate::telemetry::run_span(opts.mode, &opts.task, config.reviewer.len());
+    crate::telemetry::record_run(span, async {
+        let _terminal_title = crate::progress::start_terminal_title(repo, opts.format);
+        match opts.mode {
+            RunMode::Debate { max_rounds } => {
+                crate::debate::run_debate(repo, prompt, config, opts, max_rounds).await
+            }
+            RunMode::Parallel => crate::review::run_review(repo, prompt, config, opts).await,
+        }
+    })
+    .await
+}
+
+/// Per-preset attempted/succeeded counts in resolution order, from each job's or lane's
+/// `(preset, succeeded)`.
+pub(crate) fn preset_coverage<'a>(
+    presets: &[ReviewPreset],
+    units: impl Iterator<Item = (Option<&'a str>, bool)> + Clone,
+) -> Vec<PresetCoverage> {
+    presets
+        .iter()
+        .map(|p| {
+            let (attempted, succeeded) = units
+                .clone()
+                .filter(|(preset, _)| *preset == Some(p.name.as_str()))
+                .fold((0, 0), |(a, s), (_, ok)| (a + 1, s + usize::from(ok)));
+            PresetCoverage {
+                preset: p.name.clone(),
+                attempted,
+                succeeded,
+            }
+        })
+        .collect()
+}
+
+/// The synthesis roster: presets with surviving evidence, in resolution order. A rubric with no
+/// matching report or lane would read as an angle that was reviewed and found clean. (The session
+/// record and `pr --json` keep the FULL resolved list: they document the run's resolution.)
+pub(crate) fn surviving_presets(
+    presets: &[ReviewPreset],
+    coverage: &[PresetCoverage],
+) -> Vec<ReviewPreset> {
+    presets
+        .iter()
+        .zip(coverage)
+        .filter(|(_, c)| c.succeeded > 0)
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+pub(crate) fn synthesis_completion(
+    config: &Config,
+    preamble: String,
+    prompt: String,
+) -> Completion {
+    Completion {
+        model: config.aggregator.model.clone(),
+        prompt: Message::user(prompt),
+        preamble: Some(preamble),
+        history: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: Some(config.aggregator_max_tokens()),
+        additional_params: None,
+        reasoning: None,
+        cache_breakpoints: Default::default(),
+    }
+}
 
 /// Open the trajectory session (when enabled) and persist its attribution sidecar.
 pub(crate) async fn open_session(config: &Config) -> Result<Option<SessionLogger>> {
@@ -203,6 +353,21 @@ mod tests {
     use nitpicker_agent::llm::{LLMClient, LLMProvider};
     use nitpicker_agent::session::{JobRecord, LaneRecord, VerdictRecord};
     use rig_core::completion::{AssistantContent, Message};
+
+    #[test]
+    fn debate_needs_two_reviewers_and_both_switches_on() {
+        const MODEL: &str = "model = 'm'\nprovider = 'openai'\n";
+        let resolve = |reviewers: usize, defaults: &str, no_debate: bool| {
+            let reviewers = format!("[[reviewer]]\nname = 'r'\n{MODEL}").repeat(reviewers);
+            let config = format!("[defaults]\n{defaults}\n[aggregator]\n{MODEL}{reviewers}");
+            RunMode::resolve(&toml::from_str(&config).unwrap(), no_debate, false, 3).ok()
+        };
+        let debate = Some(RunMode::Debate { max_rounds: 3 });
+        assert_eq!(resolve(2, "", false), debate);
+        assert_eq!(resolve(2, "debate = true", true), Some(RunMode::Parallel));
+        assert_eq!(resolve(1, "debate = false", false), Some(RunMode::Parallel));
+        assert_eq!(resolve(1, "", false), None);
+    }
 
     fn synthesis_response(finish_reason: FinishReason) -> CompletionResponse {
         CompletionResponse {

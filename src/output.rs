@@ -123,14 +123,6 @@ pub enum Status {
     Error,
 }
 
-/// debate (actor/critic) vs. parallel aggregation.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewMode {
-    Debate,
-    Parallel,
-}
-
 #[derive(Debug, Serialize)]
 pub struct PrInfo {
     pub url: Option<String>,
@@ -206,7 +198,7 @@ pub struct PrReviewOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<PrInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<ReviewMode>,
+    pub mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Models>,
     /// resolved ordered preset names; present iff `status: ok` (every error envelope

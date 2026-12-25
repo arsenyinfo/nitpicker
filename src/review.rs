@@ -1,10 +1,12 @@
-use crate::output::{OutputFormat, PresetCoverage, UsageReport};
+use crate::output::{PresetCoverage, UsageReport};
 use crate::prompts::RunTask;
 use crate::routing::{
     aggregator_client, build_reviewer_pool, independent_agent_client, reviewer_client,
     reviewer_pool_compact_threshold,
 };
-use crate::telemetry::{self, RunMode};
+use crate::run::{
+    RunOptions, RunOutcome, preset_coverage, surviving_presets, synthesis_completion,
+};
 use eyre::Result;
 use indicatif::{ProgressBar, ProgressStyle};
 use nitpicker_agent::agent::{
@@ -12,13 +14,11 @@ use nitpicker_agent::agent::{
     add_spawn_subagent_tool, run_agent,
 };
 use nitpicker_agent::config::{Config, ReviewerConfig};
-use nitpicker_agent::llm::Completion;
 use nitpicker_agent::session::{
     AggregationRecord, JobRecord, VerdictRecord, sanitize_path_component,
 };
 use nitpicker_agent::telemetry::bounded;
 use nitpicker_agent::tools::all_tools;
-use rig_core::completion::Message;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -32,55 +32,19 @@ use tracing::{Instrument, error, info, info_span, warn};
 /// The pre-preset whole-agent concurrency bound, kept for the Ask path only.
 const LEGACY_ASK_CONCURRENT_AGENTS: usize = 8;
 
-pub struct ReviewOutcome {
-    pub report: String,
-    pub usage: UsageReport,
-    /// At least one review job failed; the report is synthesized from the survivors.
-    /// Surfaced as exit code 3 in the default-review/`ask`/`pr` CLI arms.
-    pub degraded: bool,
-    /// Per-preset attempted/succeeded job counts in resolution order. `None` on the Ask path.
-    pub coverage: Option<Vec<PresetCoverage>>,
-}
-
-/// Mirrors `DebateOptions`: the trailing run-control params bundled so `run_review` stays
-/// under clippy's argument limit, symmetric with the debate entry point.
-pub struct ReviewOptions<'a> {
-    pub max_turns: usize,
-    pub verbose: bool,
-    pub task: RunTask<'a>,
-    pub fallback: bool,
-    pub format: OutputFormat,
-}
-
-pub async fn run_review(
+pub(crate) async fn run_review(
     repo: &Path,
     user_prompt: &str,
     config: &Config,
-    opts: ReviewOptions<'_>,
-) -> Result<ReviewOutcome> {
-    let span = telemetry::run_span(RunMode::Parallel, &opts.task, config.reviewer.len());
-    telemetry::record_run(
-        span,
-        run_review_inner(repo, user_prompt, config, opts),
-        |o| (o.degraded, &o.usage),
-    )
-    .await
-}
-
-async fn run_review_inner(
-    repo: &Path,
-    user_prompt: &str,
-    config: &Config,
-    opts: ReviewOptions<'_>,
-) -> Result<ReviewOutcome> {
-    let ReviewOptions {
+    opts: RunOptions<'_>,
+) -> Result<RunOutcome> {
+    let RunOptions {
         max_turns,
         verbose,
         task,
         fallback,
-        format,
+        ..
     } = opts;
-    let _terminal_title = crate::progress::start_terminal_title(repo, format);
     let presets = task.presets();
     let lanes = task.lanes();
     let mut tools = all_tools();
@@ -278,7 +242,14 @@ async fn run_review_inner(
         verdict_records,
     } = collect_jobs(handles, presets).await;
     let success_count = job_records.iter().filter(|job| job.ok).count();
-    let coverage = presets.map(|ps| preset_coverage(ps, &job_records));
+    let coverage = presets.map(|ps| {
+        preset_coverage(
+            ps,
+            job_records
+                .iter()
+                .map(|job| (job.preset.as_deref(), job.ok)),
+        )
+    });
 
     let record = crate::run::RunRecord {
         logger: session_logger.as_ref(),
@@ -308,18 +279,7 @@ async fn run_review_inner(
         return Err(err);
     }
 
-    // The synthesis roster covers only presets with at least one surviving job — a rubric
-    // with no matching report would read as an angle that was reviewed and found clean.
-    // (The session record and `pr --json` keep the FULL resolved list: they document the
-    // run's resolution, not its coverage.)
-    let surviving_presets = surviving_presets(presets, coverage.as_deref());
-    let reduce_prompt = reduce_prompt(
-        task,
-        user_prompt,
-        &rendered,
-        &surviving_presets,
-        coverage.as_deref(),
-    );
+    let reduce_prompt = reduce_prompt(task, user_prompt, &rendered, coverage.as_deref());
 
     let pb_agg = mp.add(ProgressBar::new_spinner());
     pb_agg.set_style(spinner_style);
@@ -338,18 +298,7 @@ async fn run_review_inner(
                 &reviewer_clients,
                 fallback,
             ),
-            completion: Completion {
-                model: config.aggregator.model.clone(),
-                prompt: Message::user(reduce_prompt),
-                preamble: Some(task.aggregator_preamble()),
-                history: Vec::new(),
-                tools: Vec::new(),
-                tool_choice: None,
-                max_tokens: Some(config.aggregator_max_tokens()),
-                additional_params: None,
-                reasoning: None,
-                cache_breakpoints: Default::default(),
-            },
+            completion: synthesis_completion(config, task.aggregator_preamble(), reduce_prompt),
             role: "aggregator",
             failure_context: presets.map(|presets| {
                 format!(
@@ -376,8 +325,9 @@ async fn run_review_inner(
         ),
         None => text,
     };
-    Ok(ReviewOutcome {
+    Ok(RunOutcome {
         report,
+        transcript_path: None,
         usage,
         degraded: success_count < job_count,
         coverage,
@@ -388,18 +338,20 @@ fn reduce_prompt(
     task: RunTask<'_>,
     user_prompt: &str,
     rendered: &[String],
-    surviving_presets: &[crate::presets::ReviewPreset],
     coverage: Option<&[PresetCoverage]>,
 ) -> String {
     let combined = rendered.join("\n\n---\n\n");
     match task {
         RunTask::Ask => crate::prompts::ask_reduce_prompt(user_prompt, &combined),
-        RunTask::Review { .. } => crate::prompts::review_reduce_prompt(
-            user_prompt,
-            &combined,
-            surviving_presets,
-            coverage.unwrap_or_default(),
-        ),
+        RunTask::Review { presets, .. } => {
+            let coverage = coverage.unwrap_or_default();
+            crate::prompts::review_reduce_prompt(
+                user_prompt,
+                &combined,
+                &surviving_presets(presets, coverage),
+                coverage,
+            )
+        }
     }
 }
 
@@ -472,44 +424,6 @@ async fn collect_jobs(
         });
     }
     collected
-}
-
-/// The synthesis roster: presets with at least one surviving job, in resolution order. A
-/// rubric with no matching report would read as an angle that was reviewed and found clean.
-fn surviving_presets(
-    presets: Option<&[crate::presets::ReviewPreset]>,
-    coverage: Option<&[PresetCoverage]>,
-) -> Vec<crate::presets::ReviewPreset> {
-    match (presets, coverage) {
-        (Some(presets), Some(coverage)) => presets
-            .iter()
-            .zip(coverage)
-            .filter(|(_, c)| c.succeeded > 0)
-            .map(|(p, _)| p.clone())
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Per-preset attempted/succeeded counts in resolution order, from the drained job list.
-fn preset_coverage(
-    presets: &[crate::presets::ReviewPreset],
-    job_records: &[JobRecord],
-) -> Vec<PresetCoverage> {
-    presets
-        .iter()
-        .map(|p| {
-            let (attempted, succeeded) = job_records
-                .iter()
-                .filter(|j| j.preset.as_deref() == Some(p.name.as_str()))
-                .fold((0, 0), |(a, s), j| (a + 1, s + usize::from(j.ok)));
-            PresetCoverage {
-                preset: p.name.clone(),
-                attempted,
-                succeeded,
-            }
-        })
-        .collect()
 }
 
 /// Plan the job matrix: one job per reviewer for `ask` (`presets: None`), reviewers ×
@@ -768,7 +682,11 @@ mod tests {
         );
         assert_eq!(collected.usage.subagents_spawned, 4);
 
-        let coverage = preset_coverage(&presets, &collected.job_records);
+        let units = collected
+            .job_records
+            .iter()
+            .map(|j| (j.preset.as_deref(), j.ok));
+        let coverage = preset_coverage(&presets, units);
         assert_eq!(
             coverage
                 .iter()
@@ -776,7 +694,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("security", 2, 1), ("tone", 1, 0), ("simplicity", 1, 1)]
         );
-        let roster: Vec<String> = surviving_presets(Some(&presets), Some(&coverage))
+        let roster: Vec<String> = surviving_presets(&presets, &coverage)
             .into_iter()
             .map(|p| p.name)
             .collect();
@@ -799,6 +717,5 @@ mod tests {
             collected.rendered,
             ["## a review\n\nanswer", "## b review\n\n*Failed: boom*"]
         );
-        assert!(surviving_presets(None, None).is_empty());
     }
 }

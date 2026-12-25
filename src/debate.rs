@@ -1,6 +1,8 @@
 use crate::output::UsageReport;
 use crate::prompts::RunTask;
-use crate::telemetry::{self, RunMode};
+use crate::run::{
+    RunOptions, RunOutcome, preset_coverage, surviving_presets, synthesis_completion,
+};
 use eyre::Result;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use nitpicker_agent::agent::{
@@ -8,7 +10,7 @@ use nitpicker_agent::agent::{
     run_agent,
 };
 use nitpicker_agent::config::Config;
-use nitpicker_agent::llm::{Completion, LLMClientDyn, TokenUsage, is_operational_limit_error};
+use nitpicker_agent::llm::{LLMClientDyn, TokenUsage, is_operational_limit_error};
 use nitpicker_agent::provider::{build_aggregator_client, build_reviewer_client};
 use nitpicker_agent::session::{
     AggregationRecord, LaneRecord, SessionLogger, SessionWriter, VerdictRecord,
@@ -16,7 +18,6 @@ use nitpicker_agent::session::{
 };
 use nitpicker_agent::telemetry::bounded;
 use nitpicker_agent::tools::{Tool, all_tools};
-use rig_core::completion::Message;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -466,29 +467,6 @@ fn make_spinner(mp: &MultiProgress) -> ProgressBar {
     pb
 }
 
-pub struct DebateOptions<'a> {
-    pub max_rounds: usize,
-    pub max_turns: usize,
-    pub verbose: bool,
-    pub task: RunTask<'a>,
-    pub alloy: bool,
-    pub fallback: bool,
-    pub format: crate::output::OutputFormat,
-}
-
-pub struct DebateOutcome {
-    pub report: String,
-    /// Present only when a verbose run managed to save one.
-    pub transcript_path: Option<PathBuf>,
-    pub usage: UsageReport,
-    /// At least one turn failed; the report is synthesized from a partial dialogue. Surfaced as
-    /// exit code 3 in the default-review/`ask`/`pr` CLI arms.
-    pub degraded: bool,
-    /// Per-preset lane counts in resolution order (attempted is always 1 — one lane per
-    /// preset), matching the parallel path's per-job shape. `None` for Ask.
-    pub coverage: Option<Vec<crate::output::PresetCoverage>>,
-}
-
 /// One lane's full result: an independent actor/critic debate over a single preset (or the
 /// whole topic for `ask`). Convergence, degradation, and the dialogue are all lane-local;
 /// the global meta-review synthesizes across surviving lanes.
@@ -502,45 +480,28 @@ struct DebateLaneOutcome {
     usage: UsageReport,
 }
 
-pub async fn run_debate(
+/// `opts.mode` comes from `RunMode::resolve`, which guarantees the two reviewers.
+pub(crate) async fn run_debate(
     repo: &Path,
     prompt: &str,
     config: &Config,
-    opts: DebateOptions<'_>,
-) -> Result<DebateOutcome> {
-    let span = telemetry::run_span(RunMode::Debate, &opts.task, config.reviewer.len());
-    telemetry::record_run(span, run_debate_inner(repo, prompt, config, opts), |o| {
-        (o.degraded, &o.usage)
-    })
-    .await
-}
-
-async fn run_debate_inner(
-    repo: &Path,
-    prompt: &str,
-    config: &Config,
-    opts: DebateOptions<'_>,
-) -> Result<DebateOutcome> {
-    let DebateOptions {
-        max_rounds,
+    opts: RunOptions<'_>,
+    max_rounds: usize,
+) -> Result<RunOutcome> {
+    let RunOptions {
         max_turns,
         verbose,
         task,
         alloy,
         fallback,
         format,
+        ..
     } = opts;
     let presets = task.presets();
     let lane_tasks = task.lanes();
     // in json mode stdout is reserved for the final envelope; the cast lines and
     // rendered verdicts below would otherwise corrupt it.
     let stdout_ok = matches!(format, crate::output::OutputFormat::Text);
-    let _terminal_title = crate::progress::start_terminal_title(repo, format);
-    if config.reviewer.len() < 2 {
-        eyre::bail!(
-            "debate requires at least 2 reviewers in config (actor = reviewer[0], critic = reviewer[1])"
-        );
-    }
 
     let agg_cfg = &config.aggregator;
 
@@ -722,30 +683,25 @@ async fn run_debate_inner(
         return Err(err);
     }
 
-    let coverage = presets.map(|ps| lane_coverage(ps, &lanes));
+    let coverage = presets.map(|ps| {
+        preset_coverage(
+            ps,
+            lanes
+                .iter()
+                .map(|lane| (lane.preset_name.as_deref(), lane.any_turn_succeeded)),
+        )
+    });
 
     // meta-review: non-agentic single completion over the surviving lanes' dialogue
     let survivors = surviving(&lanes);
     let meta_prompt = meta_prompt(task, prompt, &survivors, coverage.as_deref());
-    let meta_completion = Completion {
-        model: agg_cfg.model.clone(),
-        prompt: Message::user(meta_prompt),
-        preamble: Some(task.meta_preamble()),
-        history: Vec::new(),
-        tools: Vec::new(),
-        tool_choice: None,
-        max_tokens: Some(config.aggregator_max_tokens()),
-        additional_params: None,
-        reasoning: None,
-        cache_breakpoints: Default::default(),
-    };
     let pb = make_spinner(&mp);
     pb.set_prefix(colored_role_stderr("Meta-review"));
     pb.set_message(crate::progress::bar_message("synthesizing…"));
     let synthesis = crate::run::synthesize(
         crate::run::Synthesis {
             client: Ok(agg_client),
-            completion: meta_completion,
+            completion: synthesis_completion(config, task.meta_preamble(), meta_prompt),
             role: "meta-review",
             failure_context: presets.map(|presets| {
                 format!(
@@ -802,7 +758,7 @@ async fn run_debate_inner(
         ),
         None => meta_text,
     };
-    Ok(DebateOutcome {
+    Ok(RunOutcome {
         report,
         transcript_path,
         usage,
@@ -985,18 +941,8 @@ fn meta_prompt(
             )
         }
         Some(presets) => {
-            // roster covers surviving lanes only — a dead lane's rubric with no matching
-            // section would read as an angle that was reviewed and found clean
-            let surviving_presets: Vec<crate::presets::ReviewPreset> = presets
-                .iter()
-                .filter(|p| {
-                    survivors
-                        .iter()
-                        .any(|lane| lane.preset_name.as_deref() == Some(p.name.as_str()))
-                })
-                .cloned()
-                .collect();
-            let gaps = crate::prompts::coverage_gaps(coverage.unwrap_or_default(), "lanes")
+            let coverage = coverage.unwrap_or_default();
+            let gaps = crate::prompts::coverage_gaps(coverage, "lanes")
                 .map(|gaps| format!("{gaps}\n\n"))
                 .unwrap_or_default();
             format!(
@@ -1009,7 +955,7 @@ fn meta_prompt(
              by the evidence, do not read it as agreement.\n\
              - A lane marked degraded had a turn fail; its dialogue is partial.\n\
              {instruction}",
-                roster = crate::prompts::preset_roster(&surviving_presets),
+                roster = crate::prompts::preset_roster(&surviving_presets(presets, coverage)),
                 sections = lane_sections(survivors),
                 instruction = task.meta_instruction(),
             )
@@ -1027,83 +973,50 @@ fn render_transcript(
     lanes: &[DebateLaneOutcome],
     max_rounds: usize,
 ) -> String {
-    let now = chrono::Local::now();
-    let label = task.label();
-    let actor_role = task.actor_role();
-    let critic_role = task.critic_role();
-    let presets = task.presets();
-    match presets {
-        // Ask: single lane, transcript shape unchanged
-        None => {
-            let lane = &lanes[0];
-            let convergence_status = match lane.converged {
-                true => format!("converged at round {}", lane.final_round),
-                false => format!("max rounds ({max_rounds}) reached without convergence"),
-            };
-            let mut transcript = format!(
-                "# Debate Transcript ({label})\n\n\
-                    **Topic:** {prompt}\n\
-                    **{actor_role} model:** {}\n\
-                    **{critic_role} model:** {}\n\
-                    **Meta-reviewer:** {}\n\
-                    **Date:** {}\n\
-                    **Convergence:** {convergence_status}\n\
-                    **Rounds:** {}\n\n---\n\n",
-                actor_model,
-                critic_model,
-                meta_model,
-                now.format("%Y-%m-%d %H:%M:%S"),
-                lane.final_round,
-            );
-            for verdict in &lane.verdicts {
-                transcript.push_str(&format!(
-                    "## {} — Round {}\n\n{}\n\n",
-                    verdict.role, verdict.round, verdict.text
-                ));
-            }
-            transcript
-        }
-        Some(_) => {
-            let mut transcript = format!(
-                "# Debate Transcript ({label})\n\n\
-                    **Topic:** {prompt}\n\
-                    **{actor_role} model:** {}\n\
-                    **{critic_role} model:** {}\n\
-                    **Meta-reviewer:** {}\n\
-                    **Date:** {}\n\
-                    **Lanes:** {}\n\n---\n\n",
-                actor_model,
-                critic_model,
-                meta_model,
-                now.format("%Y-%m-%d %H:%M:%S"),
-                lanes.len(),
-            );
-            for lane in lanes {
-                transcript.push_str(&render_lane_transcript_section(lane, max_rounds));
-            }
-            transcript
-        }
+    // Ask is the single unscoped lane: its status goes in the header, with no lane section
+    let (status, body) = match (task.presets(), lanes) {
+        (None, [lane]) => (
+            format!(
+                "**Convergence:** {}\n**Rounds:** {}",
+                transcript_convergence(lane, max_rounds),
+                lane.final_round
+            ),
+            transcript_verdicts(lane, "##"),
+        ),
+        _ => (
+            format!("**Lanes:** {}", lanes.len()),
+            lanes
+                .iter()
+                .map(|lane| render_lane_transcript_section(lane, max_rounds))
+                .collect(),
+        ),
+    };
+    format!(
+        "# Debate Transcript ({label})\n\n\
+            **Topic:** {prompt}\n\
+            **{actor_role} model:** {actor_model}\n\
+            **{critic_role} model:** {critic_model}\n\
+            **Meta-reviewer:** {meta_model}\n\
+            **Date:** {date}\n\
+            {status}\n\n---\n\n{body}",
+        label = task.label(),
+        actor_role = task.actor_role(),
+        critic_role = task.critic_role(),
+        date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+    )
+}
+
+fn transcript_convergence(lane: &DebateLaneOutcome, max_rounds: usize) -> String {
+    match lane.converged {
+        true => format!("converged at round {}", lane.final_round),
+        false => format!("max rounds ({max_rounds}) reached without convergence"),
     }
 }
 
-/// Per-preset lane coverage: attempted is always 1 (one lane per preset); a lane survived
-/// iff at least one of its turns really ran.
-fn lane_coverage(
-    presets: &[crate::presets::ReviewPreset],
-    lanes: &[DebateLaneOutcome],
-) -> Vec<crate::output::PresetCoverage> {
-    presets
+fn transcript_verdicts(lane: &DebateLaneOutcome, heading: &str) -> String {
+    lane.verdicts
         .iter()
-        .map(|p| {
-            let survived = lanes.iter().any(|lane| {
-                lane.preset_name.as_deref() == Some(p.name.as_str()) && lane.any_turn_succeeded
-            });
-            crate::output::PresetCoverage {
-                preset: p.name.clone(),
-                attempted: 1,
-                succeeded: usize::from(survived),
-            }
-        })
+        .map(|v| format!("{heading} {} — Round {}\n\n{}\n\n", v.role, v.round, v.text))
         .collect()
 }
 
@@ -1288,10 +1201,7 @@ fn write_transcript(stem: &str, transcript: &str) -> Result<PathBuf> {
 /// the meta input, because the transcript is the debugging artifact.
 fn render_lane_transcript_section(lane: &DebateLaneOutcome, max_rounds: usize) -> String {
     let name = lane.preset_name.as_deref().unwrap_or("(unnamed)");
-    let convergence = match lane.converged {
-        true => format!("converged at round {}", lane.final_round),
-        false => format!("max rounds ({max_rounds}) reached without convergence"),
-    };
+    let convergence = transcript_convergence(lane, max_rounds);
     let degraded = match lane.degraded {
         true => "yes",
         false => "no",
@@ -1302,12 +1212,7 @@ fn render_lane_transcript_section(lane: &DebateLaneOutcome, max_rounds: usize) -
     if !lane.any_turn_succeeded {
         section.push_str("*Lane failed: no successful turns; omitted from synthesis.*\n\n");
     }
-    for verdict in &lane.verdicts {
-        section.push_str(&format!(
-            "### {} — Round {}\n\n{}\n\n",
-            verdict.role, verdict.round, verdict.text
-        ));
-    }
+    section.push_str(&transcript_verdicts(lane, "###"));
     section
 }
 
