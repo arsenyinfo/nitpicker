@@ -1548,15 +1548,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_spawn_logs_one_error_paired_with_its_start() {
+    async fn a_failed_spawn_is_paired_with_its_start_and_folds_nothing() {
+        let grep = |id| tool_call(id, "grep", json!({"pattern": "hello"}));
         let spawn = tool_call("c1", "spawn_subagent", json!({"task": "look around"}));
         let run = record_run(
             vec![
                 turn(vec![spawn], 10),
+                turn(vec![grep("s1")], 5),
                 Err(eyre::eyre!("provider down")),
-                text_turn("done"),
+                turn(vec![grep("c2")], 1),
             ],
-            |_| {},
+            |config| config.terminal_tools = vec!["grep".to_string()],
         )
         .await;
 
@@ -1565,42 +1567,44 @@ mod tests {
             run.records.iter().map(record_shape).collect::<Vec<_>>(),
             [
                 (1, "spawn_subagent", "started", child, false),
+                // the parent's terminal tool is out of the child's reach
+                (1, "grep", "error", None, true),
                 (1, "spawn_subagent", "error", child, true),
+                (2, "grep", "ok", None, false),
             ]
         );
         assert_eq!(
-            tool_results(&run.requests[2].prompt),
+            tool_results(&run.requests[3].prompt),
             [("Error: provider down".to_string(), true)]
         );
+        assert_eq!(run.result.tool_calls, 2);
+        assert_eq!(run.result.usage.input_tokens, 11);
     }
 
     #[tokio::test]
-    async fn the_last_successful_finish_of_a_wave_wins() {
-        for last in ["second", ""] {
-            let run = record_run(
-                vec![
-                    turn(
-                        vec![tool_call("c1", "spawn_subagent", json!({"task": "look"}))],
-                        1,
-                    ),
-                    turn(
-                        vec![
-                            tool_call("f1", "finish", json!({"result": "first"})),
-                            tool_call("f2", "finish", json!({"result": last})),
-                            tool_call("f3", "finish", json!({"wrong": "rejected"})),
-                        ],
-                        1,
-                    ),
-                    text_turn("done"),
-                ],
-                |_| {},
-            )
-            .await;
-            assert_eq!(
-                tool_results(&run.requests[2].prompt),
-                [(last.to_string(), false)]
-            );
-        }
+    async fn the_last_successful_finish_of_a_wave_is_the_result() {
+        let finish = |id, args| tool_call(id, "finish", args);
+        let run = record_run(
+            vec![
+                turn(vec![finish("f1", json!({"wrong": "rejected"}))], 1),
+                turn(
+                    vec![
+                        finish("f2", json!({"result": "first"})),
+                        finish("f3", json!({"result": "second"})),
+                        finish("f4", json!({"wrong": "rejected"})),
+                    ],
+                    1,
+                ),
+            ],
+            |config| {
+                config.depth = AgentDepth::Subagent { level: 1 };
+                // a generic terminal tool would end the run with an empty text
+                config.terminal_tools = vec!["finish".to_string()];
+            },
+        )
+        .await;
+        assert_eq!(run.result.text, "second");
+        assert_eq!(run.result.turns, 2);
     }
 
     /// Five identical calls: the last three are blocked, which forces a cycle-break compaction.
@@ -1725,6 +1729,14 @@ mod tests {
                 (3, "grep", "ok", None, false),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn plain_text_on_a_forced_turn_is_an_error() {
+        let mut config = script_config(vec![text_turn("one"), text_turn("two")], 5, None);
+        config.terminal_tools = vec!["grep".to_string()];
+        let result = run_agent(config, "go", &tools(), Path::new(".")).await;
+        assert!(result.err().unwrap().to_string().contains("grep"));
     }
 
     #[tokio::test]
