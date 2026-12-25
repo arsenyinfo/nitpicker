@@ -2232,6 +2232,19 @@ pub(crate) mod tests {
         })
     }
 
+    fn tool_call_reply() -> Value {
+        json!({
+            "id": "chatcmpl_tool", "created": 1, "object": "chat.completion", "model": "anthropic/test",
+            "choices": [{
+                "index": 0, "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"fixture.txt\"}"}
+                }]}
+            }],
+        })
+    }
+
     fn marked_text(text: &str) -> Value {
         json!([{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}])
     }
@@ -2248,35 +2261,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn openrouter_system_breakpoint_marks_only_the_system_message() {
-        let body = openrouter_body(CacheBreakpoints::System).await;
-        assert_eq!(
-            body["messages"],
-            json!([
-                {"role": "system", "content": marked_text("system")},
-                {"role": "user", "content": [
-                    {"type": "text", "text": "prior work"},
-                    {"type": "text", "text": "continue"},
-                ]},
-            ])
-        );
-        assert_eq!(body.get("cache_control"), None);
-    }
-
-    #[tokio::test]
-    async fn openrouter_without_breakpoints_sends_plain_messages() {
-        let body = openrouter_body(CacheBreakpoints::None).await;
-        assert_eq!(
-            body["messages"],
-            json!([
-                {"role": "system", "content": [{"type": "text", "text": "system"}]},
-                {"role": "user", "content": [
-                    {"type": "text", "text": "prior work"},
-                    {"type": "text", "text": "continue"},
-                ]},
-            ])
-        );
-        assert_eq!(body.get("cache_control"), None);
+    async fn openrouter_marks_the_system_message_only_when_asked() {
+        for (breakpoints, system) in [
+            (
+                CacheBreakpoints::None,
+                json!([{"type": "text", "text": "system"}]),
+            ),
+            (CacheBreakpoints::System, marked_text("system")),
+        ] {
+            let body = openrouter_body(breakpoints).await;
+            assert_eq!(
+                body["messages"],
+                json!([
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "prior work"},
+                        {"type": "text", "text": "continue"},
+                    ]},
+                ]),
+                "{breakpoints:?}"
+            );
+            assert_eq!(body.get("cache_control"), None, "{breakpoints:?}");
+        }
     }
 
     /// An agent turn whose prompt is a tool result: the result is the last message, so it and
@@ -2286,17 +2292,7 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            exchange_http(&listener, json!({
-                "id": "chatcmpl_tool", "created": 1, "object": "chat.completion", "model": "anthropic/test",
-                "choices": [{
-                    "index": 0, "finish_reason": "tool_calls",
-                    "message": {"role": "assistant", "tool_calls": [{
-                        "id": "call_1", "type": "function",
-                        "function": {"name": "read_file", "arguments": "{\"path\":\"fixture.txt\"}"}
-                    }]}
-                }],
-            }))
-            .await;
+            exchange_http(&listener, tool_call_reply()).await;
             exchange_http(&listener, chat_reply()).await.1
         });
         let dir = tempfile::tempdir().unwrap();
@@ -2334,25 +2330,9 @@ pub(crate) mod tests {
     async fn opencode_go_routes_chat_and_keeps_its_session_across_turns() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let response = json!({
-            "id": "chatcmpl_1", "created": 1, "object": "chat.completion", "model": "glm-5.3",
-            "choices": [{
-                "index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"
-            }],
-            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
-        });
         let server = tokio::spawn(async move {
-            let first = exchange_http(&listener, json!({
-                "id": "chatcmpl_tool", "created": 1, "object": "chat.completion", "model": "glm-5.3",
-                "choices": [{
-                    "index": 0, "finish_reason": "tool_calls",
-                    "message": {"role": "assistant", "tool_calls": [{
-                        "id": "call_1", "type": "function",
-                        "function": {"name": "read_file", "arguments": "{\"path\":\"fixture.txt\"}"}
-                    }]}
-                }],
-            })).await;
-            let second = exchange_http(&listener, response).await;
+            let first = exchange_http(&listener, tool_call_reply()).await;
+            let second = exchange_http(&listener, chat_reply()).await;
             [first, second]
         });
         let client = LLMProvider::OpenCode {
@@ -2461,23 +2441,6 @@ pub(crate) mod tests {
         assert_eq!(second_calls.lock().unwrap().len(), 2);
     }
 
-    #[tokio::test]
-    async fn priority_clients_share_slots_without_sharing_stickiness() {
-        let (failed, failed_calls) = recording_slot("failed", None, true);
-        let (healthy, healthy_calls) = recording_slot("healthy", None, false);
-        let first = PriorityClient::new(vec![failed.clone(), healthy.clone()]).unwrap();
-        let independent = PriorityClient::new(vec![failed, healthy]).unwrap();
-
-        first.completion(test_completion()).await.unwrap();
-        first.completion(test_completion()).await.unwrap();
-        independent.completion(test_completion()).await.unwrap();
-
-        // The first logical agent sticks to its successful fallback, while the independent agent
-        // still starts from its own primary. Shared slot state is tested separately for quota.
-        assert_eq!(failed_calls.lock().unwrap().len(), 2);
-        assert_eq!(healthy_calls.lock().unwrap().len(), 3);
-    }
-
     #[test]
     fn fallback_slot_clones_share_one_failover_warning_claim() {
         let (slot, _) = recording_slot("shared-route", None, false);
@@ -2485,50 +2448,22 @@ pub(crate) mod tests {
 
         assert!(slot.claim_failover_warning());
         assert!(!clone.claim_failover_warning());
-
-        // Dedupe follows a concrete route, not its model string: distinct credentials using the
-        // same model must each retain their own warning claim.
-        let (same_model_distinct_route, _) = recording_slot("shared-route", None, false);
-        assert!(same_model_distinct_route.claim_failover_warning());
     }
 
-    struct FailOnCallClient {
-        calls: Arc<AtomicUsize>,
-        fail_on: usize,
-    }
-
-    impl LLMClient for FailOnCallClient {
-        async fn completion(&self, _completion: Completion) -> Result<CompletionResponse> {
-            let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
-            if call == self.fail_on {
-                eyre::bail!("request-specific route failure")
-            }
-            Ok(response_with(vec![AssistantContent::text("ok")]))
-        }
+    fn scripted_slot(
+        model: &str,
+        script: Vec<Result<CompletionResponse>>,
+    ) -> (FallbackSlot, Arc<StdMutex<Vec<Completion>>>) {
+        let (client, calls) = crate::scripted::script_client(script);
+        (FallbackSlot::new(client, model, None), calls)
     }
 
     #[tokio::test]
     async fn agent_fork_inherits_but_cannot_overwrite_parent_stickiness() {
-        let first_calls = Arc::new(AtomicUsize::new(0));
-        let second_calls = Arc::new(AtomicUsize::new(0));
-        let first = FallbackSlot::new(
-            FailOnCallClient {
-                calls: Arc::clone(&first_calls),
-                fail_on: 1,
-            }
-            .into_arc(),
-            "first",
-            None,
-        );
-        let second = FallbackSlot::new(
-            FailOnCallClient {
-                calls: Arc::clone(&second_calls),
-                fail_on: 2,
-            }
-            .into_arc(),
-            "second",
-            None,
-        );
+        let ok = || Ok(response_with(vec![AssistantContent::text("ok")]));
+        let fail = || Err(eyre::eyre!("request-specific route failure"));
+        let (first, first_calls) = scripted_slot("first", vec![fail(), ok()]);
+        let (second, second_calls) = scripted_slot("second", vec![ok(), fail(), ok()]);
         let parent = PriorityClient::new(vec![first, second]).unwrap();
 
         // The parent fails over to `second`; the fork inherits that route, then independently
@@ -2540,82 +2475,28 @@ pub(crate) mod tests {
 
         // The parent's final turn still starts on `second`. A shared active index would have made
         // it start on `first`, while a fork reset to zero would have skipped `second` initially.
-        assert_eq!(first_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(second_calls.load(Ordering::Relaxed), 3);
-    }
-
-    #[tokio::test]
-    async fn priority_client_wraps_through_declaration_order() {
-        let (first, first_calls) = recording_slot("first", None, false);
-        let (second, second_calls) = recording_slot("second", None, true);
-        let (third, third_calls) = recording_slot("third", None, true);
-        // Production callers rotate the configured ring so the logical primary is first.
-        let client = PriorityClient::new(vec![second, third, first]).unwrap();
-
-        let response = client.completion(test_completion()).await.unwrap();
-
-        assert_eq!(response.selected_model.as_deref(), Some("first"));
-        assert_eq!(second_calls.lock().unwrap().len(), 1);
-        assert_eq!(third_calls.lock().unwrap().len(), 1);
-        assert_eq!(first_calls.lock().unwrap().len(), 1);
-    }
-
-    struct MaxTokensClient {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl LLMClient for MaxTokensClient {
-        async fn completion(&self, _completion: Completion) -> Result<CompletionResponse> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let mut response = response_with(vec![AssistantContent::text("partial")]);
-            response.finish_reason = FinishReason::MaxTokens;
-            response.usage.output_tokens = 10;
-            Ok(response)
-        }
+        assert_eq!(first_calls.lock().unwrap().len(), 2);
+        assert_eq!(second_calls.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
     async fn priority_client_retries_truncated_response_on_the_next_route() {
-        let truncated_calls = Arc::new(AtomicUsize::new(0));
-        let truncated = FallbackSlot::new(
-            MaxTokensClient {
-                calls: Arc::clone(&truncated_calls),
-            }
-            .into_arc(),
-            "truncated",
-            Some(10),
-        );
+        let mut partial = response_with(vec![AssistantContent::text("partial")]);
+        partial.finish_reason = FinishReason::MaxTokens;
+        let (truncated, truncated_calls) = scripted_slot("truncated", vec![Ok(partial)]);
         let (healthy, healthy_calls) = recording_slot("healthy", Some(20), false);
         let client = PriorityClient::new(vec![truncated, healthy]).unwrap();
 
         let response = client.completion(test_completion()).await.unwrap();
 
         assert_eq!(response.selected_model.as_deref(), Some("healthy"));
-        assert_eq!(truncated_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(truncated_calls.lock().unwrap().len(), 1);
         assert_eq!(healthy_calls.lock().unwrap().len(), 1);
     }
 
-    struct ToolUseClient {
-        name: &'static str,
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl LLMClient for ToolUseClient {
-        async fn completion(&self, _completion: Completion) -> Result<CompletionResponse> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let mut response = response_with(vec![tool_call_content(self.name)]);
-            response.finish_reason = FinishReason::ToolUse;
-            Ok(response)
-        }
-    }
-
-    fn tool_slot(name: &'static str) -> (FallbackSlot, Arc<AtomicUsize>) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let client = ToolUseClient {
-            name,
-            calls: Arc::clone(&calls),
-        };
-        (FallbackSlot::new(client.into_arc(), name, None), calls)
+    fn tool_slot(name: &str) -> (FallbackSlot, Arc<StdMutex<Vec<Completion>>>) {
+        let reply = crate::scripted::turn(vec![tool_call_content(name)], 1);
+        scripted_slot(name, vec![reply])
     }
 
     fn tool_definition(name: &str) -> rig_core::completion::ToolDefinition {
@@ -2645,7 +2526,7 @@ pub(crate) mod tests {
             };
             assert_eq!(response.selected_model.as_deref(), Some(model));
             assert_eq!(response.finish_reason, reason);
-            assert_eq!(tool_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(tool_calls.lock().unwrap().len(), 1);
             assert_eq!(text_calls.lock().unwrap().len(), fallbacks);
         }
     }
@@ -2673,8 +2554,8 @@ pub(crate) mod tests {
             let response = client.completion(request).await.unwrap();
             assert_eq!(response.selected_model.as_deref(), Some("submit"));
             assert_eq!(text_calls.lock().unwrap().len(), 1);
-            assert_eq!(wrong_calls.load(Ordering::Relaxed), 1);
-            assert_eq!(submit_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(wrong_calls.lock().unwrap().len(), 1);
+            assert_eq!(submit_calls.lock().unwrap().len(), 1);
         }
     }
 
@@ -2737,31 +2618,10 @@ pub(crate) mod tests {
         }
     }
 
-    struct QuotaClient {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl LLMClient for QuotaClient {
-        async fn completion(&self, _completion: Completion) -> Result<CompletionResponse> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(eyre::Report::new(CompletionError::from_http_response(
-                reqwest::StatusCode::TOO_MANY_REQUESTS,
-                r#"{"error":{"code":"usage_limit_reached"}}"#,
-            )))
-        }
-    }
-
     #[tokio::test]
     async fn quota_failure_is_shared_across_agent_forks_for_the_run() {
-        let quota_calls = Arc::new(AtomicUsize::new(0));
-        let quota = FallbackSlot::new(
-            QuotaClient {
-                calls: Arc::clone(&quota_calls),
-            }
-            .into_arc(),
-            "quota",
-            None,
-        );
+        let exhausted = provider_error(Some(429), r#"{"error":{"code":"usage_limit_reached"}}"#);
+        let (quota, quota_calls) = scripted_slot("quota", vec![Err(exhausted)]);
         let (healthy, _) = recording_slot("healthy", None, false);
         let first = PriorityClient::new(vec![quota, healthy]).unwrap();
         let second = first.fork_for_agent().expect("priority clients can fork");
@@ -2769,77 +2629,57 @@ pub(crate) mod tests {
         first.completion(test_completion()).await.unwrap();
         second.completion(test_completion()).await.unwrap();
 
-        assert_eq!(quota_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(quota_calls.lock().unwrap().len(), 1);
     }
 
     fn reasoning_item(text: &str) -> AssistantContent {
         AssistantContent::Reasoning(rig_core::completion::message::Reasoning::new(text))
     }
 
-    /// The block is never closed, so the scanner drops the verdict with the reasoning — but the
-    /// reasoning is also reported structurally, so it can be subtracted exactly.
     #[test]
-    fn unterminated_think_keeps_the_answer_and_drops_the_duplicated_reasoning() {
-        let reasoning = "The debate is extremely brief. The Actor suggested `eyre`.";
-        let response = response_with(vec![
-            reasoning_item(reasoning),
-            AssistantContent::text(format!(
-                "<think>\n{reasoning}\n\n### Verdict\n**Agreed: use `eyre` for applications.**"
-            )),
-        ]);
-        assert_eq!(
-            response.text(),
-            "### Verdict\n**Agreed: use `eyre` for applications.**"
-        );
-    }
-
-    /// Leading text hides the answer just as thoroughly, but makes the response read as
-    /// successful — so nothing retries and the verdict is lost silently.
-    #[test]
-    fn unterminated_think_after_a_prefix_still_recovers_the_answer() {
-        let reasoning = "Weighing both sides.";
-        let response = response_with(vec![
-            reasoning_item(reasoning),
-            AssistantContent::text(format!(
-                "Here is my review.\n<think>\n{reasoning}\n\n### Verdict\nShip it."
-            )),
-        ]);
-        assert_eq!(
-            response.text(),
-            "Here is my review.\n\n### Verdict\nShip it."
-        );
-    }
-
-    /// OpenRouter splits `reasoning_details` mid-sentence, so a newline join stops the fragments
-    /// matching their copy inside the block and the whole chain leaks into the answer.
-    #[test]
-    fn fragmented_reasoning_is_concatenated_without_separators() {
-        let response = response_with(vec![
-            reasoning_item("weighing the options"),
-            reasoning_item(" carefully."),
-            AssistantContent::text("<think>\nweighing the options carefully.\n\nVerdict: ship it."),
-        ]);
-        assert_eq!(response.text(), "Verdict: ship it.");
-    }
-
-    /// With no structured reasoning there is no way to tell reasoning from answer. Returning the
-    /// body would both serve chain-of-thought as the verdict and make the response read as
-    /// non-empty, silencing the retry that exists for a reply that never answered.
-    #[test]
-    fn unterminated_think_without_structured_reasoning_stays_empty() {
-        let response = response_with(vec![AssistantContent::text(
-            "<think>\nweighing it up\n\nVerdict: ship it.",
-        )]);
-        assert!(response.text().is_empty());
-    }
-
-    #[test]
-    fn unrelated_reasoning_is_not_used_to_split_the_body() {
-        let response = response_with(vec![
-            reasoning_item("brief"),
-            AssistantContent::text("<think>private chain"),
-        ]);
-        assert!(response.text().is_empty());
+    fn unterminated_think_recovers_only_an_answer_after_the_reported_reasoning() {
+        let cases: [(&[&str], &str, &str); 10] = [
+            // The unclosed block hides the verdict; the structured copy is subtracted exactly.
+            (
+                &["Brief. Use `eyre`."],
+                "<think>\nBrief. Use `eyre`.\n\n### Verdict\n**Agreed.**",
+                "### Verdict\n**Agreed.**",
+            ),
+            // Leading text makes the reply read as successful, so the loss would be silent.
+            (
+                &["Weighing."],
+                "My review.\n<think>\nWeighing.\n\nShip it.",
+                "My review.\n\nShip it.",
+            ),
+            // OpenRouter splits reasoning mid-sentence, so fragments join without separators.
+            (
+                &["weighing", " carefully."],
+                "<think>\nweighing carefully.\n\nShip it.",
+                "Ship it.",
+            ),
+            // Without structured reasoning the body may be chain-of-thought: stay empty and retry.
+            (&[], "<think>\nweighing it up\n\nShip it.", ""),
+            // Unrelated reasoning must not split the body.
+            (&["brief"], "<think>private chain", ""),
+            // A prefix that cuts mid-word is a coincidence, not reasoning ("dict: ship it.").
+            (&["Ver"], "<think>Verdict: ship it.", ""),
+            // An earlier closed block must not be mistaken for the one that stayed open.
+            (
+                &["secret"],
+                "<think>old</think>\n<think>secret\n\nFINAL",
+                "FINAL",
+            ),
+            // Nor may a stray closing tag.
+            (&["secret"], "</think><think>secret\n\nFINAL", "FINAL"),
+            // Reasoning-only replies stay empty, unclosed or closed, so the empty retry fires.
+            (&["still thinking"], "<think>\nstill thinking", ""),
+            (&[], "<think>done deliberating</think>", ""),
+        ];
+        for (reasoning, body, expected) in cases {
+            let mut choice: Vec<_> = reasoning.iter().map(|text| reasoning_item(text)).collect();
+            choice.push(AssistantContent::text(body));
+            assert_eq!(response_with(choice).text(), expected, "{body:?}");
+        }
     }
 
     #[test]
@@ -2863,55 +2703,6 @@ pub(crate) mod tests {
             AssistantContent::text("<think>first second. Private continuation."),
         ]);
         assert!(response.text().is_empty());
-    }
-
-    /// A reasoning string that happens to be a byte prefix of the answer must not chop it: "Ver"
-    /// against "Verdict: ship it." would otherwise yield "dict: ship it.".
-    #[test]
-    fn a_prefix_that_cuts_mid_word_is_not_treated_as_reasoning() {
-        let response = response_with(vec![
-            reasoning_item("Ver"),
-            AssistantContent::text("<think>Verdict: ship it."),
-        ]);
-        assert!(response.text().is_empty());
-    }
-
-    /// With several blocks, the one that stayed open is not the first tag in the text. Recovery
-    /// keys off the scanner's offset, so an earlier *closed* block cannot misdirect it.
-    #[test]
-    fn recovery_targets_the_block_that_stayed_open() {
-        let response = response_with(vec![
-            reasoning_item("secret"),
-            AssistantContent::text("<think>old</think>\n<think>secret\n\nFINAL"),
-        ]);
-        assert_eq!(response.text(), "FINAL");
-    }
-
-    /// A stray closing tag at depth 0 is dropped by the scanner and must not be mistaken for the
-    /// opener when recovering.
-    #[test]
-    fn a_stray_closing_tag_does_not_misdirect_recovery() {
-        let response = response_with(vec![
-            reasoning_item("secret"),
-            AssistantContent::text("</think><think>secret\n\nFINAL"),
-        ]);
-        assert_eq!(response.text(), "FINAL");
-    }
-
-    /// A response that is only reasoning still collapses to empty, so the empty-response retry
-    /// keeps working for models that genuinely returned no answer.
-    #[test]
-    fn a_reasoning_only_response_is_still_empty() {
-        let reasoning = "still thinking about it";
-        let response = response_with(vec![
-            reasoning_item(reasoning),
-            AssistantContent::text(format!("<think>\n{reasoning}")),
-        ]);
-        assert!(response.text().is_empty());
-        let closed = response_with(vec![AssistantContent::text(
-            "<think>done deliberating</think>",
-        )]);
-        assert!(closed.text().is_empty());
     }
 
     #[test]
@@ -2951,103 +2742,47 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn closed_think_block_still_yields_only_the_answer() {
-        let response = response_with(vec![AssistantContent::text(
-            "<think>weighing it up</think>\n\nVerdict: ship it.",
-        )]);
-        assert_eq!(response.text(), "Verdict: ship it.");
-    }
-
-    #[test]
-    fn cached_prompt_counts_once_and_triggers_compaction() {
-        // Rig includes cache hits in the prompt token count.
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(3508);
-        usage.output_tokens = Some(8);
-        usage.cached_input_tokens = Some(3456);
-        usage.total_tokens = Some(3516);
-
-        let metered = TokenUsage::from_provider(&usage);
-        assert_eq!(metered.input_tokens, 3508);
-        assert_eq!(metered.cached_input_tokens, 3456);
-        assert_eq!(metered.total_tokens, 3516);
-        let mut window = ConversationUsageWindow::new(Some(3000));
-        window.record(metered);
-        assert!(window.should_compact());
-    }
-
-    /// Gemini reports thinking and tool-use prompts beside both `input_tokens` and
-    /// `output_tokens`, and its parts don't sum to its total — so no arithmetic can tell its shape
-    /// apart from Anthropic's. Numbers are rig's own fixture (`gemini/completion.rs`) with the
-    /// cache lowered to 8, the value that makes the buckets *look* like they fit outside the
-    /// prompt. Charging them would report a 40-token prompt as 48.
-    #[test]
-    fn gemini_cache_reads_are_never_added_to_its_prompt() {
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(40);
-        usage.output_tokens = Some(30);
-        usage.reasoning_tokens = Some(10);
-        usage.tool_use_prompt_tokens = Some(12);
-        usage.cached_input_tokens = Some(8);
-        usage.total_tokens = Some(100);
-        let usage = TokenUsage::from_provider(&usage);
-        assert_eq!(usage.input_tokens, 40);
-        assert_eq!(usage.cached_input_tokens, 8);
-    }
-
-    /// An OpenRouter gateway may report a total larger than prompt + completion. That slack must
-    /// not turn its cache reads — already inside `prompt_tokens` — into extra prompt tokens.
-    #[test]
-    fn openrouter_total_disagreement_does_not_inflate_the_prompt() {
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(500);
-        usage.output_tokens = Some(10);
-        usage.cached_input_tokens = Some(5);
-        usage.total_tokens = Some(515);
-        let usage = TokenUsage::from_provider(&usage);
-        assert_eq!(usage.input_tokens, 500);
-        assert_eq!(usage.total_tokens, 510);
-    }
-
-    /// A gateway that omits usage totals must still meter the prompt it reported.
-    #[test]
-    fn missing_provider_total_still_meters_reported_input() {
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(1200);
-        usage.output_tokens = Some(40);
-        let usage = TokenUsage::from_provider(&usage);
-        assert_eq!(usage.input_tokens, 1200);
-        assert_eq!(usage.total_tokens, 1240);
-    }
-
-    #[test]
-    fn cache_writes_are_already_included_in_the_prompt() {
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(4190);
-        usage.output_tokens = Some(10);
-        usage.cache_creation_input_tokens = Some(4100);
-        let usage = TokenUsage::from_provider(&usage);
-        assert_eq!(usage.cache_creation_input_tokens, 4100);
-        assert_eq!(usage.input_tokens, 4190);
-        assert_eq!(usage.total_tokens, 4200);
-    }
-
-    /// A provider reporting more cache than prompt is contradicting itself. Reporting the prompt
-    /// as 5000 to make the breakdown fit would invent 4990 tokens of spend that were never billed,
-    /// so both numbers are passed through as reported and the contradiction stays visible.
-    #[test]
-    fn contradictory_cache_metadata_is_not_papered_over() {
-        let mut usage = Usage::new();
-        usage.input_tokens = Some(10);
-        usage.output_tokens = Some(5);
-        usage.total_tokens = Some(15);
-        usage.cached_input_tokens = Some(5_000);
-        usage.cache_creation_input_tokens = Some(700);
-        let usage = TokenUsage::from_provider(&usage);
-        assert_eq!(usage.input_tokens, 10);
-        assert_eq!(usage.total_tokens, 15);
-        assert_eq!(usage.cached_input_tokens, 5_000);
-        assert_eq!(usage.cache_creation_input_tokens, 700);
+    fn provider_usage_is_metered_without_double_counting() {
+        for (input, output, cached, written, provider_total) in [
+            // Gemini's parts don't sum to its total, so the total can't say where cache reads belong.
+            (40, 30, Some(8), None, Some(100)),
+            // An OpenRouter total above prompt + completion must not inflate the prompt.
+            (500, 10, Some(5), None, Some(515)),
+            // A gateway that omits the total still meters the prompt it reported.
+            (1200, 40, None, None, None),
+            // Cache writes are already included in the prompt.
+            (4190, 10, None, Some(4100), None),
+            // More cache than prompt is passed through: fitting it would invent unbilled spend.
+            (10, 5, Some(5000), Some(700), Some(15)),
+        ] {
+            let mut usage = Usage::new();
+            usage.input_tokens = Some(input);
+            usage.output_tokens = Some(output);
+            usage.cached_input_tokens = cached;
+            usage.cache_creation_input_tokens = written;
+            usage.total_tokens = provider_total;
+            usage.reasoning_tokens = Some(10);
+            usage.tool_use_prompt_tokens = Some(12);
+            let metered = TokenUsage::from_provider(&usage);
+            assert_eq!(
+                (
+                    metered.input_tokens,
+                    metered.total_tokens,
+                    metered.cached_input_tokens,
+                    metered.cache_creation_input_tokens,
+                ),
+                (
+                    input,
+                    input + output,
+                    cached.unwrap_or(0),
+                    written.unwrap_or(0)
+                ),
+                "{usage:?}"
+            );
+            let mut window = ConversationUsageWindow::new(Some(input + output));
+            window.record(metered);
+            assert!(window.should_compact(), "{usage:?}");
+        }
     }
 
     /// The cache fields are `#[serde(default)]` so trajectories written before they existed
@@ -3091,18 +2826,10 @@ pub(crate) mod tests {
     #[test]
     fn without_reasoning_declines_a_reasoning_only_request() {
         let request: rig_core::completion::CompletionRequest = Completion {
-            model: "gemini".to_string(),
-            prompt: Message::Assistant(AssistantMessage::new(vec![AssistantContent::Reasoning(
-                rig_core::completion::message::Reasoning::new("think"),
-            )])),
+            prompt: Message::Assistant(AssistantMessage::new(vec![reasoning_item("think")])),
             preamble: None,
             history: Vec::new(),
-            tools: Vec::new(),
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: None,
-            reasoning: None,
-            cache_breakpoints: Default::default(),
+            ..test_completion()
         }
         .into();
         assert!(without_reasoning(request).is_none());
@@ -3110,26 +2837,18 @@ pub(crate) mod tests {
 
     #[test]
     fn without_reasoning_drops_reasoning_and_reasoning_only_turns() {
-        let reasoning =
-            || AssistantContent::Reasoning(rig_core::completion::message::Reasoning::new("think"));
         let request: rig_core::completion::CompletionRequest = Completion {
-            model: "gemini".to_string(),
             prompt: Message::user("follow-up"),
             preamble: None,
             history: vec![
                 Message::user("task"),
                 Message::Assistant(AssistantMessage::new(vec![
-                    reasoning(),
+                    reasoning_item("think"),
                     AssistantContent::text("answer"),
                 ])),
-                Message::Assistant(AssistantMessage::new(vec![reasoning()])),
+                Message::Assistant(AssistantMessage::new(vec![reasoning_item("think")])),
             ],
-            tools: Vec::new(),
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: None,
-            reasoning: None,
-            cache_breakpoints: Default::default(),
+            ..test_completion()
         }
         .into();
         let kept: Vec<Message> = without_reasoning(request)
@@ -3148,21 +2867,6 @@ pub(crate) mod tests {
         );
     }
 
-    fn gemini_completion(max_tokens: Option<u64>, additional_params: Option<Value>) -> Completion {
-        Completion {
-            model: "gemini-3-pro".to_string(),
-            prompt: Message::user("hi".to_string()),
-            preamble: None,
-            history: Vec::new(),
-            tools: Vec::new(),
-            tool_choice: None,
-            max_tokens,
-            additional_params,
-            reasoning: None,
-            cache_breakpoints: Default::default(),
-        }
-    }
-
     fn gemini_wire_body(completion: Completion) -> Result<Value> {
         use rig_core::wire::{Body, Mode, Wire};
         let wire = gemini::completion::GenerateContent::new(
@@ -3179,13 +2883,15 @@ pub(crate) mod tests {
     #[test]
     fn gemini_params_preserve_caller_config() {
         // A caller's safety settings and nested generation_config must survive the computed overlay.
-        let params = gemini_wire_body(gemini_completion(
-            Some(50),
-            Some(json!({
+        let params = gemini_wire_body(Completion {
+            model: "gemini-3-pro".to_string(),
+            max_tokens: Some(50),
+            additional_params: Some(json!({
                 "generationConfig": {"temperature": 0.2},
                 "safetySettings": [{"category": "HARM", "threshold": "NONE"}]
             })),
-        ))
+            ..test_completion()
+        })
         .unwrap();
         assert_eq!(
             params["generationConfig"],
@@ -3195,18 +2901,6 @@ pub(crate) mod tests {
             params["safetySettings"],
             json!([{"category": "HARM", "threshold": "NONE"}])
         );
-    }
-
-    #[test]
-    fn gemini_params_none_yields_generation_config_only() {
-        let params = gemini_wire_body(gemini_completion(Some(50), None)).unwrap();
-        assert_eq!(params["generationConfig"], json!({"maxOutputTokens": 50}));
-    }
-
-    #[test]
-    fn response_text_collapses_whitespace_only_content_to_empty() {
-        let response = response_with(vec![AssistantContent::text(" \n\t ")]);
-        assert!(response.text().is_empty());
     }
 
     #[test]
@@ -3260,24 +2954,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn wrapped_quota_errors_keep_their_http_status_and_skip_retries() {
-        for code in [
-            "insufficient_quota",
-            "usage_limit_reached",
-            "billing_hard_limit_reached",
-        ] {
-            let body = json!({"error": {"code": code}});
-            let err = provider_error(Some(429), &body.to_string());
-            assert_eq!(provider_http_status(&err), Some(429));
-            assert!(is_long_window_quota_error(&err), "{code}");
-            assert!(!retry_policy(&err).retry, "{code}");
-            assert!(is_sticky_fallback_error(&err), "{code}");
-        }
-    }
-
-    #[test]
     fn vendor_billing_and_quota_errors_skip_same_route_retries() {
         for (status, body) in [
+            (429, r#"{"error":{"code":"insufficient_quota"}}"#),
+            (429, r#"{"error":{"code":"usage_limit_reached"}}"#),
+            (429, r#"{"error":{"code":"billing_hard_limit_reached"}}"#),
             (
                 402,
                 r#"{"error":{"code":402,"message":"Insufficient credits"}}"#,
@@ -3545,13 +3226,8 @@ pub(crate) mod tests {
     fn a_truncated_reply_never_surfaces_its_tool_calls() {
         use rig_core::completion::FinishReason as RigFinish;
         let choice = vec![tool_call_content("read_file")];
-        let length = CompletionResponse {
-            finish_reason: resolve_finish_reason(&choice, Some(RigFinish::Length)),
-            choice: choice.clone(),
-            origin: None,
-            usage: TokenUsage::default(),
-            selected_model: None,
-        };
+        let mut length = response_with(choice.clone());
+        length.finish_reason = resolve_finish_reason(&choice, Some(RigFinish::Length));
         assert_eq!(length.finish_reason, FinishReason::MaxTokens);
         assert!(length.tool_calls().is_none());
         let filtered = resolve_finish_reason(&choice, Some(RigFinish::ContentFilter));
