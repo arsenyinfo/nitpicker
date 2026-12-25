@@ -821,6 +821,12 @@ mod tests {
     }
 
     #[test]
+    fn codex_accepts_texts_after_a_tool_result() {
+        let body = build_body_value(&crate::llm::tests::texts_after_tool_result()).unwrap();
+        crate::llm::tests::assert_texts_follow_the_tool_result(&body["input"]);
+    }
+
+    #[test]
     fn resolve_auth_path_modes() {
         // absolute CODEX_HOME wins
         let p = resolve_auth_path(Some("/custom/codex"), Some(PathBuf::from("/home/u"))).unwrap();

@@ -1892,7 +1892,7 @@ fn resolve_finish_reason(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rig_core::ProviderError as CompletionError;
     use rig_core::completion::Usage;
@@ -2090,6 +2090,116 @@ mod tests {
             body["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
             "ephemeral"
         );
+    }
+
+    /// What a turn sends after a cycle-break whose compaction failed: tool results, then the
+    /// note, then one more user text (the final-turn wrap-up).
+    pub(crate) fn texts_after_tool_result() -> Completion {
+        use rig_core::completion::message::{ToolResultContent, UserContent};
+        let AssistantContent::ToolCall(call) =
+            crate::scripted::tool_call("call_sentinel", "read_file", json!({"path": "a.txt"}))
+        else {
+            unreachable!()
+        };
+        let result = call.result(vec![ToolResultContent::text("result-sentinel")]);
+        Completion {
+            prompt: Message::user("wrap-up-sentinel"),
+            history: vec![
+                Message::user("task-sentinel"),
+                Message::Assistant(rig_core::completion::AssistantMessage::new(vec![
+                    AssistantContent::ToolCall(call),
+                ])),
+                Message::User {
+                    content: vec![UserContent::ToolResult(result)],
+                },
+                Message::user("note-sentinel"),
+            ],
+            // rig renders tool exchanges as plain text when a request declares no tools
+            tools: crate::tools::tool_definitions(&crate::tools::all_tools()),
+            ..test_completion()
+        }
+    }
+
+    /// Every text reaches the wire once, in conversation order.
+    pub(crate) fn assert_texts_follow_the_tool_result(conversation: &Value) {
+        let wire = conversation.to_string();
+        let positions = [
+            "task-sentinel",
+            "result-sentinel",
+            "note-sentinel",
+            "wrap-up-sentinel",
+        ]
+        .map(|sentinel| {
+            assert_eq!(wire.matches(sentinel).count(), 1, "{sentinel} in {wire}");
+            wire.find(sentinel).unwrap()
+        });
+        assert!(positions.is_sorted(), "{wire}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_accepts_texts_after_a_tool_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let reply = json!({
+                "content": [{ "type": "text", "text": "ok" }],
+                "id": "msg_test", "model": "claude-test", "role": "assistant", "type": "message",
+                "stop_reason": "end_turn", "stop_sequence": null,
+                "usage": { "input_tokens": 1, "output_tokens": 1 }
+            });
+            exchange_http(&listener, reply).await.1
+        });
+        let client = RigClient::Anthropic(
+            anthropic::AnthropicConfig::new("test-key").with_base_url(format!("http://{address}")),
+            false,
+        );
+        LLMClient::completion(&client, texts_after_tool_result())
+            .await
+            .unwrap();
+        let body = server.await.unwrap();
+        assert_texts_follow_the_tool_result(&body["messages"]);
+        // Anthropic wants the result first in the user message right after the call
+        let messages = body["messages"].as_array().unwrap();
+        let call = messages
+            .iter()
+            .position(|message| message["role"] == "assistant")
+            .unwrap();
+        assert_eq!(messages[call + 1]["role"], "user");
+        assert_eq!(messages[call + 1]["content"][0]["type"], "tool_result");
+    }
+
+    #[tokio::test]
+    async fn openrouter_accepts_texts_after_a_tool_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { exchange_http(&listener, chat_reply()).await.1 });
+        LLMClient::completion(&openrouter_at(&base_url), texts_after_tool_result())
+            .await
+            .unwrap();
+        let body = server.await.unwrap();
+        assert_texts_follow_the_tool_result(&body["messages"]);
+        let messages = body["messages"].as_array().unwrap();
+        let call = messages
+            .iter()
+            .position(|message| message["role"] == "assistant")
+            .unwrap();
+        assert_eq!(messages[call + 1]["role"], "tool");
+        assert_eq!(
+            messages[call + 1]["tool_call_id"],
+            messages[call]["tool_calls"][0]["id"]
+        );
+    }
+
+    #[test]
+    fn gemini_accepts_texts_after_a_tool_result() {
+        let body = gemini_wire_body(texts_after_tool_result()).unwrap();
+        assert_texts_follow_the_tool_result(&body["contents"]);
+        let contents = body["contents"].as_array().unwrap();
+        let call = contents
+            .iter()
+            .position(|content| content["role"] == "model")
+            .unwrap();
+        assert!(contents[call + 1]["parts"][0]["functionResponse"].is_object());
     }
 
     fn openrouter_at(base_url: &str) -> RigClient {
