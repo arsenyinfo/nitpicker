@@ -13,6 +13,13 @@ Notable user-visible changes are recorded here. The format follows
 - `nitpicker-agent`: retry backoff is actually jittered on macOS. Its clock has microsecond
   resolution, so every delay used to be exactly half the nominal one and parallel agents retried
   in lockstep.
+- `nitpicker-agent`: when compaction fails while breaking a tool-call loop, that turn's tool results
+  are kept instead of being overwritten by the loop warning.
+- `nitpicker-agent`: a second compaction correction replays the exchange in order.
+- `nitpicker-agent`: trajectory records of a disabled tool or a spawn without a task carry the error
+  text, so `reflect` shows why they failed.
+- `nitpicker-agent`: usage includes the replies rejected on the way to a successful compaction, so
+  reported tokens can be slightly higher.
 
 ## [0.12.0] - 2026-12-18
 
