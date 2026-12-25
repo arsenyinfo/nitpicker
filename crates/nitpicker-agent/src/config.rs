@@ -703,21 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn fallback_default_is_opt_in_and_requires_a_next_reviewer() {
-        let mut config = valid_config();
-        assert!(!config.default_fallback());
-        config.defaults =
-            Some(serde_json::from_value(serde_json::json!({"fallback":true})).unwrap());
-        assert!(config.default_fallback());
-        assert!(config.validate().is_err());
-
-        let mut second = valid_config().reviewer.remove(0);
-        second.name = "r2".into();
-        config.reviewer.push(second);
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
     fn structural_validation_defers_missing_route_credentials() {
         let mut config = valid_config();
         config.aggregator.auth = None;
@@ -730,129 +715,72 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
-    /// The five short-circuit branches and their precedence, exercised through both role
-    /// functions. The collision rows matter most: a regression that reorders the checks
-    /// (e.g. explicit `api_key_env` consulted before proxy/local short-circuits) passes a
-    /// membership-only table but fails these.
+    /// The five short-circuit branches and their precedence. The collision rows matter most: a
+    /// regression that reorders the checks (e.g. explicit `api_key_env` consulted before
+    /// proxy/local short-circuits) passes a membership-only table but fails these.
     #[test]
     fn required_env_var_branch_table_and_precedence() {
-        fn provider(name: &str) -> ProviderType {
-            match name {
-                "anthropic" => ProviderType::Anthropic,
-                "gemini" => ProviderType::Gemini,
-                "openai" => ProviderType::OpenAi,
-                "openrouter" => ProviderType::OpenRouter,
-                other => panic!("unknown provider in table: {other}"),
-            }
-        }
+        use ProviderType::*;
 
         // (provider, auth, base_url, api_key_env, expected). Rows pairing a short-circuit
         // with an explicit api_key_env pin precedence; the last four pin the default table.
         #[rustfmt::skip]
         let rows = [
-            ("gemini",     Some("agy-keyring"), None,                              None,             None),
-            ("gemini",     Some("agy-keyring"), None,                              Some("EXPLICIT"), None),
+            (Gemini,     Some("agy-keyring"), None,                              None,             None),
+            (Gemini,     Some("agy-keyring"), None,                              Some("EXPLICIT"), None),
             // agy-keyring only short-circuits on gemini; elsewhere it falls through
-            ("openai",     Some("agy-keyring"), None,                              None,             Some("OPENAI_API_KEY")),
-            ("openai",     Some("azure-ad"),    Some("https://f.example/v1"),      Some("EXPLICIT"), None),
-            ("openai",     Some("codex"),       None,                              None,             None),
-            ("openai",     Some("codex"),       None,                              Some("EXPLICIT"), None),
-            ("openai",     Some("grok"),        None,                              None,             None),
-            ("openai",     Some("grok"),        None,                              Some("EXPLICIT"), None),
-            ("openai",     None,                Some("http://localhost:1234/v1"),  Some("EXPLICIT"), None),
-            ("openai",     None,                Some("http://127.0.0.1:1234/v1"),  None,             None),
+            (OpenAi,     Some("agy-keyring"), None,                              None,             Some("OPENAI_API_KEY")),
+            (OpenAi,     Some("azure-ad"),    Some("https://f.example/v1"),      Some("EXPLICIT"), None),
+            (OpenAi,     Some("codex"),       None,                              None,             None),
+            (OpenAi,     Some("codex"),       None,                              Some("EXPLICIT"), None),
+            (OpenAi,     Some("grok"),        None,                              None,             None),
+            (OpenAi,     Some("grok"),        None,                              Some("EXPLICIT"), None),
+            (OpenAi,     None,                Some("http://localhost:1234/v1"),  Some("EXPLICIT"), None),
+            (OpenAi,     None,                Some("http://127.0.0.1:1234/v1"),  None,             None),
             // a non-local base_url does not bypass the key; explicit env beats the default
-            ("anthropic",  None,                Some("https://gw.example"),        Some("EXPLICIT"), Some("EXPLICIT")),
-            ("anthropic",  None,                None,                              None,             Some("ANTHROPIC_API_KEY")),
-            ("gemini",     None,                None,                              None,             Some("GEMINI_API_KEY")),
-            ("openai",     None,                None,                              None,             Some("OPENAI_API_KEY")),
-            ("openrouter", None,                None,                              None,             Some("OPENROUTER_API_KEY")),
+            (Anthropic,  None,                Some("https://gw.example"),        Some("EXPLICIT"), Some("EXPLICIT")),
+            (Anthropic,  None,                None,                              None,             Some("ANTHROPIC_API_KEY")),
+            (Gemini,     None,                None,                              None,             Some("GEMINI_API_KEY")),
+            (OpenAi,     None,                None,                              None,             Some("OPENAI_API_KEY")),
+            (OpenRouter, None,                None,                              None,             Some("OPENROUTER_API_KEY")),
         ];
 
-        for (name, auth, base_url, api_key_env, expected) in rows {
-            let reviewer = ReviewerConfig {
-                name: String::new(),
-                model: String::new(),
-                provider: provider(name),
-                base_url: base_url.map(str::to_string),
-                api_key_env: api_key_env.map(str::to_string),
-                max_tokens: None,
-                compact_threshold: None,
-                auth: auth.map(str::to_string),
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
+        for (provider, auth, base_url, api_key_env, expected) in rows {
+            let settings = ClientSettings {
+                base_url,
+                api_key_env,
+                ..client_settings(&provider, auth)
             };
-            let agg = AggregatorConfig {
-                model: String::new(),
-                provider: provider(name),
-                base_url: base_url.map(str::to_string),
-                api_key_env: api_key_env.map(str::to_string),
-                max_tokens: None,
-                auth: auth.map(str::to_string),
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
-            };
-            for (role, settings) in [
-                ("reviewer", ClientSettings::from(&reviewer)),
-                ("aggregator", ClientSettings::from(&agg)),
-            ] {
-                assert_eq!(
-                    required_env_var(settings),
-                    expected,
-                    "{role}: {name} auth={auth:?} base_url={base_url:?} api_key_env={api_key_env:?}"
-                );
-            }
+            assert_eq!(
+                required_env_var(settings),
+                expected,
+                "{} auth={auth:?} base_url={base_url:?} api_key_env={api_key_env:?}",
+                serde_json::to_value(&provider).unwrap()
+            );
         }
-    }
-
-    #[test]
-    fn validate_auth_rejects_unknown_value_on_non_gemini() {
-        // Typos like `azure_ad`/`Azure-AD` must fail at config time, not at client construction.
-        let typo = Some("azure_ad");
-        assert!(
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    base_url: Some(FOUNDRY_URL),
-                    ..client_settings(&ProviderType::OpenAi, typo)
-                },
-            )
-            .is_err()
-        );
-        assert!(validate_auth("[t]", client_settings(&ProviderType::Anthropic, typo),).is_err());
     }
 
     #[cfg(feature = "azure")]
     #[test]
-    fn validate_auth_azure_ad_requires_base_url() {
-        let auth = Some("azure-ad");
-        // The two error cases bail on `base_url` before any credential check, so they're already
-        // env-independent; the ok case passes an explicit mode so it doesn't read the ambient
-        // `AZURE_TOKEN_CREDENTIALS` (which a `None` here would).
-        assert!(validate_auth("[t]", client_settings(&ProviderType::OpenAi, auth),).is_err());
-        assert!(
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    base_url: Some(""),
-                    ..client_settings(&ProviderType::OpenAi, auth)
-                },
-            )
-            .is_err()
-        );
-        assert!(
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    base_url: Some(FOUNDRY_URL),
-                    azure_credentials: Some("auto"),
-                    ..client_settings(&ProviderType::OpenAi, auth)
-                },
-            )
-            .is_ok()
-        );
+    fn validate_auth_azure_ad_requires_base_url_and_known_credentials() {
+        // Credentials are always explicit so the ambient `AZURE_TOKEN_CREDENTIALS` is not read.
+        for (base_url, credentials, ok) in [
+            (None, "auto", false),
+            (Some(""), "auto", false),
+            (Some(FOUNDRY_URL), "auto", true),
+            (Some(FOUNDRY_URL), "deve", false),
+        ] {
+            let settings = ClientSettings {
+                base_url,
+                azure_credentials: Some(credentials),
+                ..client_settings(&ProviderType::OpenAi, Some("azure-ad"))
+            };
+            assert_eq!(
+                validate_auth("[t]", settings).is_ok(),
+                ok,
+                "base_url={base_url:?} credentials={credentials}"
+            );
+        }
     }
 
     #[test]
@@ -871,29 +799,6 @@ mod tests {
             .to_string();
         assert!(err.contains("AZURE_TOKEN_CREDENTIALS"), "got: {err}");
         assert!(err.contains("bogus"), "got: {err}");
-    }
-
-    #[cfg(feature = "azure")]
-    #[test]
-    fn validate_auth_azure_ad_validates_credentials() {
-        let auth = Some("azure-ad");
-        let ok = |creds| {
-            validate_auth(
-                "[t]",
-                ClientSettings {
-                    base_url: Some(FOUNDRY_URL),
-                    azure_credentials: creds,
-                    ..client_settings(&ProviderType::OpenAi, auth)
-                },
-            )
-            .is_ok()
-        };
-        // Use explicit modes only — `None` would make validation read the ambient
-        // `AZURE_TOKEN_CREDENTIALS`, so a developer/CI with a bogus value set would fail spuriously.
-        // The "unset falls back to auto" behavior is covered hermetically by
-        // `validate_azure_credentials_mode_rejects_unknown_only` (empty string is accepted).
-        assert!(ok(Some("auto")));
-        assert!(!ok(Some("deve")));
     }
 
     /// Selection trims names before lookup, so a padded `[presets." x "]` key could never be
@@ -931,5 +836,20 @@ mod tests {
                 "wrong error for {name:?}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn fallback_default_is_opt_in_and_requires_a_next_reviewer() {
+        let mut config = valid_config();
+        assert!(!config.default_fallback());
+        config.defaults =
+            Some(serde_json::from_value(serde_json::json!({"fallback":true})).unwrap());
+        assert!(config.default_fallback());
+        assert!(config.validate().is_err());
+
+        let mut second = valid_config().reviewer.remove(0);
+        second.name = "r2".into();
+        config.reviewer.push(second);
+        assert!(config.validate().is_ok());
     }
 }

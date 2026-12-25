@@ -554,12 +554,6 @@ mod tests {
     use rig_core::completion::message::Message;
     use serde_json::json;
 
-    fn jwt(claims: Value) -> String {
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
-        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-        format!("{header}.{payload}.sig")
-    }
-
     #[test]
     fn parse_version_extracts_semver_token() {
         assert_eq!(
@@ -586,10 +580,9 @@ mod tests {
 
     #[test]
     fn parse_tokens_reads_oidc_entry_and_prefers_default_issuer() {
-        let access = jwt(json!({ "exp": 2_000_000_000u64 }));
         let raw = json!({
             "https://other.example::cid": {
-                "key": access,
+                "key": "access",
                 "auth_mode": "oidc",
                 "refresh_token": "rt-other",
                 "expires_at": "2099-01-01T00:00:00Z",
@@ -597,7 +590,7 @@ mod tests {
                 "oidc_client_id": "cid-other"
             },
             "https://auth.x.ai::cid": {
-                "key": access,
+                "key": "access",
                 "auth_mode": "oidc",
                 "refresh_token": "rt-xai",
                 "expires_at": "2026-11-25T16:41:39.926269Z",

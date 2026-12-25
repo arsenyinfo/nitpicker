@@ -818,82 +818,41 @@ pub async fn resolve_free_models_with_fallback(config: &mut Config, fallback: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AggregatorConfig, ReviewerConfig};
     use rig_core::ProviderError as CompletionError;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn unkeyed_free_config() -> Config {
-        let missing = "NITPICKER_TEST_MISSING_OPENROUTER_FALLBACK_KEY_9E42".to_string();
-        Config {
-            defaults: None,
-            aggregator: AggregatorConfig {
-                model: "free".to_string(),
-                provider: ProviderType::OpenRouter,
-                base_url: None,
-                api_key_env: Some(missing.clone()),
-                max_tokens: None,
-                auth: None,
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
-            },
-            reviewer: vec![ReviewerConfig {
-                name: String::new(),
-                model: "free".to_string(),
-                provider: ProviderType::OpenRouter,
-                base_url: None,
-                api_key_env: Some(missing),
-                max_tokens: None,
-                compact_threshold: None,
-                auth: None,
-                azure_scope: None,
-                azure_credentials: None,
-                reasoning: None,
-            }],
-            presets: None,
-        }
+        let route = serde_json::json!({
+            "provider": "openrouter",
+            "model": "free",
+            "api_key_env": "NITPICKER_TEST_MISSING_OPENROUTER_FALLBACK_KEY_9E42",
+        });
+        serde_json::from_value(serde_json::json!({
+            "aggregator": route,
+            "reviewer": [route, route],
+        }))
+        .unwrap()
     }
 
     #[tokio::test]
     async fn fallback_leaves_unkeyed_free_routes_for_client_construction_to_skip() {
-        let mut fallback_config = unkeyed_free_config();
-        resolve_free_models_with_fallback(&mut fallback_config, true)
+        let mut config = unkeyed_free_config();
+        resolve_free_models_with_fallback(&mut config, true)
             .await
             .unwrap();
-        assert_eq!(fallback_config.aggregator.model, "free");
-        assert_eq!(fallback_config.reviewer[0].model, "free");
-        assert_eq!(fallback_config.reviewer[0].name, "free_0");
+        assert_eq!(config.aggregator.model, "free");
+        let reviewers: Vec<_> = config
+            .reviewer
+            .iter()
+            .map(|r| (r.name.as_str(), r.model.as_str()))
+            .collect();
+        assert_eq!(reviewers, [("free_0", "free"), ("free_1", "free")]);
 
         let err = resolve_free_models(&mut unkeyed_free_config())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("missing env var"));
-    }
-
-    #[tokio::test]
-    async fn unresolved_free_reviewers_receive_stable_config_order_names() {
-        let mut config = unkeyed_free_config();
-        config.reviewer.push(ReviewerConfig {
-            name: String::new(),
-            model: "free".to_string(),
-            provider: ProviderType::OpenRouter,
-            base_url: None,
-            api_key_env: config.reviewer[0].api_key_env.clone(),
-            max_tokens: None,
-            compact_threshold: None,
-            auth: None,
-            azure_scope: None,
-            azure_credentials: None,
-            reasoning: None,
-        });
-
-        resolve_free_models_with_fallback(&mut config, true)
-            .await
-            .unwrap();
-
-        assert_eq!(config.reviewer[0].name, "free_0");
-        assert_eq!(config.reviewer[1].name, "free_1");
     }
 
     #[test]
@@ -931,42 +890,39 @@ mod tests {
 
     #[test]
     fn only_authentication_failures_reject_a_smoke_test_credential() {
-        let unauthorized = eyre::Report::new(CompletionError::from_http_response(
-            reqwest::StatusCode::UNAUTHORIZED,
-            r#"{"error":{"message":"invalid key"}}"#,
-        ));
-        assert_eq!(
-            failed_smoke_test_outcome(&unauthorized),
-            SmokeTestOutcome::CredentialRejected
-        );
-
-        // OpenRouter also uses 403 for model permissions and guardrails, so it cannot prove the
-        // whole credential is unusable. The resolver must keep trying other candidates.
-        let forbidden = eyre::Report::new(CompletionError::from_http_response(
-            reqwest::StatusCode::FORBIDDEN,
-            r#"{"error":{"message":"model unavailable for this key"}}"#,
-        ));
-        assert_eq!(
-            failed_smoke_test_outcome(&forbidden),
-            SmokeTestOutcome::CandidateFailed
-        );
-
-        let typed_auth = eyre::Report::new(CompletionError::from_provider_body(
-            r#"{"error":{"error_type":"authentication"}}"#,
-        ));
-        assert_eq!(
-            failed_smoke_test_outcome(&typed_auth),
-            SmokeTestOutcome::CredentialRejected
-        );
-
-        let gateway = eyre::Report::new(CompletionError::from_http_response(
-            reqwest::StatusCode::BAD_GATEWAY,
-            r#"{"upstream":{"error":{"type":"invalid_api_key"}}}"#,
-        ));
-        assert_eq!(
-            failed_smoke_test_outcome(&gateway),
-            SmokeTestOutcome::CandidateFailed
-        );
+        for (status, body, rejected) in [
+            (Some(401), r#"{"error":{"message":"invalid key"}}"#, true),
+            // OpenRouter also uses 403 for model permissions and guardrails, so it cannot prove the
+            // whole credential is unusable. The resolver must keep trying other candidates.
+            (
+                Some(403),
+                r#"{"error":{"message":"model unavailable for this key"}}"#,
+                false,
+            ),
+            (None, r#"{"error":{"error_type":"authentication"}}"#, true),
+            (
+                Some(502),
+                r#"{"upstream":{"error":{"type":"invalid_api_key"}}}"#,
+                false,
+            ),
+        ] {
+            let error = match status {
+                Some(status) => CompletionError::from_http_response(
+                    reqwest::StatusCode::from_u16(status).unwrap(),
+                    body,
+                ),
+                None => CompletionError::from_provider_body(body),
+            };
+            let expected = match rejected {
+                true => SmokeTestOutcome::CredentialRejected,
+                false => SmokeTestOutcome::CandidateFailed,
+            };
+            assert_eq!(
+                failed_smoke_test_outcome(&eyre::Report::new(error)),
+                expected,
+                "{status:?} {body}"
+            );
+        }
     }
 
     #[test]
