@@ -157,6 +157,12 @@ struct PrMeta {
     /// The PR's target branch — the trust anchor `pr` mode reads `nitpicker.toml` from.
     #[serde(rename = "baseRefName")]
     base_ref_name: String,
+    /// The commit GitHub compares the PR against. Its branch tip may have moved on since, which
+    /// does not change the merge-base.
+    #[serde(rename = "baseRefOid")]
+    base_ref_oid: String,
+    /// Names the PR's own repository, which `origin` need not be (a fork checkout).
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -184,8 +190,13 @@ pub fn check_gh() -> Result<()> {
 
 fn fetch_pr_meta(url: Option<&str>, repo: &Path) -> Result<PrMeta> {
     let mut cmd = Command::new("gh");
-    cmd.args(["pr", "view", "--json", "title,body,headRefOid,baseRefName"])
-        .current_dir(repo);
+    cmd.args([
+        "pr",
+        "view",
+        "--json",
+        "title,body,headRefOid,baseRefName,baseRefOid,url",
+    ])
+    .current_dir(repo);
     if let Some(u) = url {
         cmd.arg(u);
     }
@@ -379,8 +390,8 @@ fn assert_clean_working_tree(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refreshes remote-tracking branches so `detect_base_branch` doesn't operate on stale state.
-/// Fatal: if origin can't be fetched, the diff base would be stale and the review unreliable.
+/// Refreshes remote-tracking branches: the base branch's `nitpicker.toml` is read from them.
+/// Fatal: a stale base branch would supply outdated review policy.
 fn refresh_remote_branches(repo: &Path) -> Result<()> {
     let out = Command::new("git")
         .args(["fetch", "origin", "--prune"])
@@ -390,7 +401,7 @@ fn refresh_remote_branches(repo: &Path) -> Result<()> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         eyre::bail!(
-            "git fetch origin failed: {}\nReview would run against a stale base branch. Fix the remote or pass `--clone` to review in a fresh temp clone.",
+            "git fetch origin failed: {}\nReview would use a stale base branch config. Fix the remote or pass `--clone` to review in a fresh temp clone.",
             stderr.trim()
         );
     }
@@ -469,6 +480,53 @@ fn clone_pr(repo_slug: &str, pr_number: u32, dir: &Path) -> Result<()> {
         eyre::bail!("git clone failed: {}", stderr.trim());
     }
     checkout_pr_branch(dir, pr_number)
+}
+
+/// The diff snapshot of the checked-out PR against its own base, fetched if it is not local.
+fn pr_diff_context(repo: &Path, meta: &PrMeta) -> Result<String> {
+    let (slug, _) = parse_pr_url(&meta.url)?;
+    ensure_commit(
+        repo,
+        &format!("https://github.com/{slug}.git"),
+        &meta.base_ref_oid,
+    )
+    .wrap_err_with(|| format!("cannot get the PR's base commit (`{}`)", meta.base_ref_name))?;
+    crate::detect_diff_context(
+        repo,
+        crate::DiffBase::PullRequest {
+            branch: &meta.base_ref_name,
+            commit: &meta.base_ref_oid,
+        },
+    )
+}
+
+/// Fails rather than letting the caller pick another base: the review would cover, and post
+/// comments on, changes that are not part of the PR.
+fn ensure_commit(repo: &Path, remote: &str, commit: &str) -> Result<()> {
+    let present = Command::new("git")
+        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+        .current_dir(repo)
+        .output()
+        .wrap_err("failed to look up the commit")?;
+    if present.status.success() {
+        return Ok(());
+    }
+    let out = Command::new("git")
+        .args([
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            remote,
+            commit,
+        ])
+        .current_dir(repo)
+        .output()
+        .wrap_err("failed to run git fetch")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eyre::bail!("git fetch {remote} {commit} failed: {}", stderr.trim());
+    }
+    Ok(())
 }
 
 /// Create the working directory for a temporary clone under a stable repository basename.
@@ -871,6 +929,7 @@ struct PreparedPr {
     pr_number: Option<u32>,
     meta: PrMeta,
     comments: Vec<PrComment>,
+    diff_context: String,
     // set when we switch branches in the user's own repo; its Drop restores HEAD on the way out
     // (including on panic/early-error), so it must outlive the whole review
     _restore_guard: Option<BranchRestoreGuard>,
@@ -927,12 +986,12 @@ fn prepare_pr(args: &PrArgs, repo_arg: &Path) -> Result<PreparedPr> {
             } => {
                 // fetch meta first — a failure here leaves the branch untouched
                 let meta = fetch_pr_meta(Some(&url), &user_repo)?;
-                // refresh remote-tracking branches so the diff is computed against an up-to-date base
+                // refresh remote-tracking branches so config is read from an up-to-date base branch
                 refresh_remote_branches(&user_repo)?;
                 // Skip the fetch+checkout dance only when HEAD already points at the PR head AND we
                 // are on a real branch with a clean tree. Otherwise fall through to checkout:
-                //   - a detached HEAD at the PR head must still get a named branch (else
-                //     `detect_diff_context` bails) and a restore guard to re-detach afterwards;
+                //   - a detached HEAD at the PR head must still get a named branch and a restore
+                //     guard to re-detach afterwards;
                 //   - a dirty tree must be rejected by `assert_clean_working_tree`, never reviewed —
                 //     skipping would feed local uncommitted WIP into the review and the PR comment.
                 let head_matches = get_head_commit(&user_repo)
@@ -974,7 +1033,7 @@ fn prepare_pr(args: &PrArgs, repo_arg: &Path) -> Result<PreparedPr> {
             }
             PrFlow::CurrentBranch { repo: user_repo } => {
                 let meta = fetch_pr_meta(None, &user_repo)?;
-                // refresh remote-tracking branches so the diff is computed against an up-to-date base
+                // refresh remote-tracking branches so config is read from an up-to-date base branch
                 refresh_remote_branches(&user_repo)?;
                 _tmpdir_guard = None;
                 _restore_guard = None;
@@ -986,6 +1045,9 @@ fn prepare_pr(args: &PrArgs, repo_arg: &Path) -> Result<PreparedPr> {
     // reverse declaration order — HEAD restored, temp dir removed, lock released last — the
     // same teardown the returned struct encodes in its field order
     let comments = fetch_pr_comments(url_for_gh.as_deref(), &repo)?;
+    // here rather than at prompt assembly, so that an unavailable base or an empty diff fails
+    // before free-model resolution runs live smoke calls
+    let diff_context = pr_diff_context(&repo, &meta)?;
 
     Ok(PreparedPr {
         repo,
@@ -993,6 +1055,7 @@ fn prepare_pr(args: &PrArgs, repo_arg: &Path) -> Result<PreparedPr> {
         pr_number,
         meta,
         comments,
+        diff_context,
         _restore_guard,
         _tmpdir_guard,
         _lock,
@@ -1025,9 +1088,13 @@ async fn run_review_inner(
         "\n\n---\n🔍 Reviewed by [nitpicker](https://github.com/arsenyinfo/nitpicker)";
 
     let format = args.output_format();
-    let diff_context = crate::detect_diff_context(repo, None)?;
     let full_prompt = crate::context::append_to_prompt(
-        build_pr_prompt(meta, comments, &diff_context, args.prompt.as_deref()),
+        build_pr_prompt(
+            meta,
+            comments,
+            &prepared.diff_context,
+            args.prompt.as_deref(),
+        ),
         &crate::context::load_context_files(context_files)?,
     );
     let max_turns = config.max_turns(args.max_turns)?;
@@ -1151,9 +1218,10 @@ async fn run_review_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        BranchRestoreGuard, HeadConfig, HeadState, PrComment, choose_repo_config,
-        create_temp_clone_repo_dir, get_head_state, head_config_state, is_trusted_github_remote,
-        lock_path, pr_failure_exit, read_base_branch_config,
+        BranchRestoreGuard, HeadConfig, HeadState, PrComment, PrMeta, choose_repo_config,
+        create_temp_clone_repo_dir, ensure_commit, get_head_state, head_config_state,
+        is_trusted_github_remote, lock_path, pr_diff_context, pr_failure_exit,
+        read_base_branch_config,
     };
     use std::path::Path;
     use std::process::Command;
@@ -1347,6 +1415,100 @@ mod tests {
                 "one",
             ],
         );
+    }
+
+    fn commit_file(repo: &Path, name: &str) -> String {
+        std::fs::write(repo.join(name), "x\n").unwrap();
+        git(repo, &["add", name]);
+        git(
+            repo,
+            &[
+                "-c",
+                "user.email=t@test",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                name,
+            ],
+        );
+        super::get_head_commit(repo).unwrap()
+    }
+
+    fn pr_meta(base: &str, base_oid: &str) -> PrMeta {
+        PrMeta {
+            title: String::new(),
+            body: String::new(),
+            head_ref_oid: String::new(),
+            base_ref_name: base.to_string(),
+            base_ref_oid: base_oid.to_string(),
+            url: "https://github.com/owner/repo/pull/1".to_string(),
+        }
+    }
+
+    /// The target is neither the default branch nor what the same-named local and origin
+    /// branches point at (a stale fork), so any base but the reported commit adds files.
+    #[test]
+    fn pr_diff_covers_only_changes_since_the_reported_base_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        git(repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(repo, &["update-ref", "refs/remotes/origin/parent", "main"]);
+        git(repo, &["branch", "parent"]);
+        git(repo, &["switch", "-c", "feature"]);
+        commit_file(repo, "parent.txt");
+        // the target moved on after the PR was cut from it
+        git(repo, &["switch", "--detach"]);
+        let parent = commit_file(repo, "later.txt");
+        git(repo, &["switch", "feature"]);
+        commit_file(repo, "own.txt");
+
+        let context = pr_diff_context(repo, &pr_meta("parent", &parent)).unwrap();
+        assert!(context.contains("own.txt"), "{context}");
+        for foreign in ["parent.txt", "later.txt"] {
+            assert!(!context.contains(foreign), "{foreign}: {context}");
+        }
+        assert!(
+            context.contains(&format!("`parent` @ `{parent}`")),
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn pr_without_common_history_with_its_base_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let base = commit_file(repo, "base.txt");
+        git(repo, &["switch", "--orphan", "feature"]);
+        commit_file(repo, "own.txt");
+
+        assert!(pr_diff_context(repo, &pr_meta("main", &base)).is_err());
+    }
+
+    #[test]
+    fn missing_base_commit_is_fetched_by_id_or_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (upstream, repo) = (dir.path().join("upstream"), dir.path().join("repo"));
+        for path in [&upstream, &repo] {
+            std::fs::create_dir(path).unwrap();
+            init_repo(path);
+        }
+        let base = commit_file(&upstream, "base.txt");
+        // the branch has moved on, so only a fetch by id can ask for this commit
+        commit_file(&upstream, "later.txt");
+        let remote = upstream.to_str().unwrap();
+        let present = || crate::resolve_commit_oid(&repo, &base).is_ok();
+
+        assert!(!present());
+        ensure_commit(&repo, remote, &base).unwrap();
+        assert!(present());
+        // already local: the remote is not contacted
+        ensure_commit(&repo, "/no/such/remote", &base).unwrap();
+        assert!(ensure_commit(&repo, remote, &"1".repeat(40)).is_err());
     }
 
     #[test]
