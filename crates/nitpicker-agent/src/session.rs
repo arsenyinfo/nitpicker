@@ -286,4 +286,44 @@ mod tests {
         assert_eq!(restored.binary_revision.as_deref(), Some("abc123-dirty"));
         assert_eq!(restored.protocol_prompt_sha256, "f".repeat(64));
     }
+
+    /// Staged verdicts are a required part of the session evidence contract. Records predating
+    /// that contract must not silently enter reflection with weaker evidence.
+    #[test]
+    fn aggregation_records_require_and_round_trip_staged_verdicts() {
+        let current = AggregationRecord {
+            kind: "aggregation".to_string(),
+            model: "m".to_string(),
+            text: String::new(),
+            error: Some("provider 500".to_string()),
+            rounds: None,
+            converged: None,
+            presets: Some(vec!["security".to_string()]),
+            lanes: Some(vec![LaneRecord {
+                preset: "security".to_string(),
+                rounds: 1,
+                converged: true,
+                degraded: false,
+            }]),
+            verdicts: vec![VerdictRecord {
+                lens: Some("security".to_string()),
+                stage: "Reviewer · round 1".to_string(),
+                text: "Looks unsafe.".to_string(),
+                ok: true,
+            }],
+            jobs: Some(vec![JobRecord {
+                label: "security · r".to_string(),
+                preset: Some("security".to_string()),
+                ok: false,
+            }]),
+        };
+        let round_tripped: AggregationRecord =
+            serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        assert_eq!(round_tripped.error.as_deref(), Some("provider 500"));
+        assert_eq!(round_tripped.lanes.unwrap()[0].preset, "security");
+        assert_eq!(round_tripped.verdicts[0].stage, "Reviewer · round 1");
+        assert!(!round_tripped.jobs.unwrap()[0].ok);
+        let outdated = r#"{"kind":"aggregation","model":"m","text":"t"}"#;
+        assert!(serde_json::from_str::<AggregationRecord>(outdated).is_err());
+    }
 }

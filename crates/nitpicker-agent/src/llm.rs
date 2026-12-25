@@ -2448,6 +2448,11 @@ pub(crate) mod tests {
 
         assert!(slot.claim_failover_warning());
         assert!(!clone.claim_failover_warning());
+
+        // Dedupe follows a concrete route, not its model string: distinct credentials using the
+        // same model must each retain their own warning claim.
+        let (same_model_distinct_route, _) = recording_slot("shared-route", None, false);
+        assert!(same_model_distinct_route.claim_failover_warning());
     }
 
     fn scripted_slot(
@@ -2900,6 +2905,16 @@ pub(crate) mod tests {
         assert_eq!(
             params["safetySettings"],
             json!([{"category": "HARM", "threshold": "NONE"}])
+        );
+
+        // agent turns send no extra params, so the cap must create the object itself
+        let bare = Completion {
+            max_tokens: Some(50),
+            ..test_completion()
+        };
+        assert_eq!(
+            gemini_wire_body(bare).unwrap()["generationConfig"],
+            json!({"maxOutputTokens": 50})
         );
     }
 

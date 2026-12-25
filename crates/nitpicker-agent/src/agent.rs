@@ -1632,6 +1632,7 @@ mod tests {
         assert_eq!(history[1], Message::user(CYCLE_BREAK_NOTE));
         let compact = run.records.iter().find(|r| r.tool == "compact").unwrap();
         assert_eq!(record_shape(compact), (2, "compact", "ok", None, true));
+        assert_eq!(compact.result.as_deref(), Some("so far"));
     }
 
     #[tokio::test]
@@ -1720,6 +1721,10 @@ mod tests {
 
         assert_eq!(run.requests[0].tool_choice, None);
         assert_eq!(run.requests[1].tool_choice, only_tool("grep"));
+        assert_eq!(
+            run.requests[1].prompt,
+            Message::user(terminal_submission_prompt(&["grep".to_string()]))
+        );
         assert_eq!(tool_names(&run.requests[0]), tool_names(&run.requests[1]));
         // read_file would succeed if the allowlist let it run
         assert_eq!(
@@ -1892,6 +1897,7 @@ mod tests {
 
             let record = run.records.iter().find(|r| r.tool == "compact").unwrap();
             assert_eq!(record_shape(record), (2, "compact", "error", None, true));
+            assert_eq!(record.result.as_deref(), Some("summarizer down again"));
             let agent = only(capture.named("invoke_agent"));
             let compact = only(capture.named("compact"));
             assert_eq!(compact.parent, Some(agent.id));

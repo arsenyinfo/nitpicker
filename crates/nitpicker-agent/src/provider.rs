@@ -191,4 +191,16 @@ mod tests {
             .expect("missing proxy fails");
         assert_eq!(err.to_string(), "Gemini proxy required but not available");
     }
+
+    /// `Config::validate` rejects this too, but library callers can build a client without it.
+    #[cfg(not(feature = "azure"))]
+    #[test]
+    fn azure_ad_without_the_feature_never_falls_back_to_an_api_key() {
+        let reviewer: ReviewerConfig = serde_json::from_value(serde_json::json!({
+            "name": "r", "model": "m", "provider": "openai", "auth": "azure-ad"
+        }))
+        .unwrap();
+        let err = build_reviewer_client(&reviewer, None).err().unwrap();
+        assert!(err.to_string().contains("--features azure"));
+    }
 }

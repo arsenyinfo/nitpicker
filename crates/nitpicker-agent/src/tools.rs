@@ -747,11 +747,18 @@ mod tests {
     /// Asserts the sorted postcondition, since two default-seeded maps can coincide by chance.
     #[test]
     fn tool_definitions_are_sorted_by_name() {
-        let names: Vec<String> = tool_definitions(&super::all_tools())
-            .into_iter()
-            .map(|definition| definition.name.to_string())
-            .collect();
-        assert_eq!(names, ["git", "glob", "grep", "read_file"]);
+        let names = |tools| -> Vec<String> {
+            tool_definitions(&tools)
+                .into_iter()
+                .map(|definition| definition.name.to_string())
+                .collect()
+        };
+        assert_eq!(
+            names(super::all_tools()),
+            ["git", "glob", "grep", "read_file"]
+        );
+        // reflection has no checkout to run git in
+        assert_eq!(names(super::reflect_tools()), ["glob", "grep", "read_file"]);
     }
 
     #[test]

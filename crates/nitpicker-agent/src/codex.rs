@@ -656,6 +656,15 @@ mod tests {
         };
         let json = build_body_value(&with_effort).unwrap();
         assert_eq!(json["reasoning"]["effort"], "xhigh");
+
+        let raw_params = Completion {
+            additional_params: Some(json!({"reasoning": {"effort": "low"}})),
+            reasoning: None,
+            ..with_effort
+        };
+        let json = build_body_value(&raw_params).unwrap();
+        assert_eq!(json["reasoning"]["effort"], "low");
+        assert_eq!(json["store"], false);
     }
 
     #[test]

@@ -760,6 +760,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn both_roles_carry_their_key_override_into_the_client_settings() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "aggregator": {"model": "m", "provider": "openai",
+                "base_url": "https://gw.example", "api_key_env": "EXPLICIT"},
+            "reviewer": [{"name": "r", "model": "m", "provider": "openai",
+                "base_url": "https://gw.example", "api_key_env": "EXPLICIT"}]
+        }))
+        .unwrap();
+        for settings in [
+            ClientSettings::from(&config.reviewer[0]),
+            ClientSettings::from(&config.aggregator),
+        ] {
+            assert_eq!(required_env_var(settings), Some("EXPLICIT"));
+        }
+    }
+
     #[cfg(feature = "azure")]
     #[test]
     fn validate_auth_azure_ad_requires_base_url_and_known_credentials() {

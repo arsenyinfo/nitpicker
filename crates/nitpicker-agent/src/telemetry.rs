@@ -202,4 +202,16 @@ mod tests {
         assert!(cut.len() <= MAX_ATTR_CHARS);
         assert_eq!(cut, "é".repeat(MAX_ATTR_CHARS / 2));
     }
+
+    #[test]
+    fn finish_reason_labels_are_constant_except_other() {
+        assert_eq!(finish_reason_label(&FinishReason::Stop), "stop");
+        assert_eq!(finish_reason_label(&FinishReason::MaxTokens), "length");
+        assert_eq!(finish_reason_label(&FinishReason::ToolUse), "tool_calls");
+        assert_eq!(finish_reason_label(&FinishReason::None), "none");
+        assert_eq!(
+            finish_reason_label(&FinishReason::Other("content_filter".to_string())),
+            "content_filter"
+        );
+    }
 }
