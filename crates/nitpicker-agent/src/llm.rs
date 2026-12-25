@@ -177,6 +177,18 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .saturating_add(other.cache_creation_input_tokens);
+    }
+
     /// Rig already includes cache reads and writes in its normalized input count.
     pub fn from_provider(usage: &rig_core::completion::Usage) -> Self {
         let input_tokens = usage.input_tokens.unwrap_or_default();

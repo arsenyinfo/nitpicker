@@ -1,7 +1,4 @@
-use crate::llm::{
-    CacheBreakpoints, Completion, CompletionResponse, LLMClientDyn, TokenUsage,
-    throttled_completion,
-};
+use crate::llm::{CacheBreakpoints, Completion, LLMClientDyn, TokenUsage, throttled_completion};
 use eyre::Result;
 use rig_core::completion::message::{ToolChoice, ToolResultContent, UserContent};
 use rig_core::completion::{AssistantContent, Message};
@@ -28,14 +25,10 @@ enum CompactionInput<'a> {
     Transcript(&'a str),
 }
 
-enum CorrectionMode {
-    MissingSummary,
-    WrapSummary,
-}
-
 /// Which model summarizes, under the agent's own cap rather than a separate one.
-#[derive(Clone, Copy)]
-struct CompactionModel<'a> {
+struct Summarizer<'a> {
+    semaphore: &'a Semaphore,
+    client: Arc<dyn LLMClientDyn>,
     model: &'a str,
     max_tokens: Option<u64>,
 }
@@ -57,16 +50,21 @@ pub async fn compact_history(
         return Ok(None);
     }
 
-    let outcome = summarize_history(
+    let summarizer = Summarizer {
         semaphore,
         client,
-        CompactionModel { model, max_tokens },
-        system_prompt,
-        history,
-        turn,
-        usage,
-    )
-    .await?;
+        model,
+        max_tokens,
+    };
+    let mut spent = TokenUsage::default();
+    let summary = summarizer
+        .summarize_history(system_prompt, history, turn, usage, &mut spent)
+        .await?;
+    let outcome = CompactionOutcome {
+        usage: spent,
+        summary,
+        trigger_usage: usage,
+    };
     let continue_msg = Message::user(CONTINUE_MESSAGE.to_string());
     *history = vec![
         Message::user(format!(
@@ -89,195 +87,85 @@ pub async fn compact_history(
     Ok(Some(outcome))
 }
 
-async fn summarize_history(
-    semaphore: &Semaphore,
-    client: Arc<dyn LLMClientDyn>,
-    model: CompactionModel<'_>,
-    system_prompt: &str,
-    thread: &[Message],
-    turn: usize,
-    usage: TokenUsage,
-) -> Result<CompactionOutcome> {
-    match run_compaction(
-        semaphore,
-        &client,
-        model,
-        system_prompt,
-        CompactionInput::Messages(thread),
-        turn,
-        usage,
-    )
-    .await
-    {
-        Ok(outcome) => Ok(outcome),
-        Err(err) => {
-            warn!("in-context compaction failed ({err}), retrying with rendered transcript");
-            let transcript = render_history_as_text(thread);
-            let outcome = run_compaction(
-                semaphore,
-                &client,
-                model,
-                system_prompt,
-                CompactionInput::Transcript(&transcript),
-                turn,
-                usage,
+impl Summarizer<'_> {
+    async fn summarize_history(
+        &self,
+        system_prompt: &str,
+        thread: &[Message],
+        turn: usize,
+        usage: TokenUsage,
+        spent: &mut TokenUsage,
+    ) -> Result<String> {
+        let input = CompactionInput::Messages(thread);
+        let prompt = build_compaction_prompt(&input, system_prompt, turn, usage);
+        match self.summarize(&input, prompt, spent).await {
+            Ok(summary) => Ok(summary),
+            Err(err) => {
+                warn!("in-context compaction failed ({err}), retrying with rendered transcript");
+                let transcript = render_history_as_text(thread);
+                let input = CompactionInput::Transcript(&transcript);
+                let prompt = build_compaction_prompt(&input, system_prompt, turn, usage);
+                let summary = self.summarize(&input, prompt, spent).await?;
+                info!("rendered transcript compaction succeeded");
+                Ok(summary)
+            }
+        }
+    }
+
+    /// Asks for a summary, then corrects a reply without one, replaying the exchange so far.
+    /// `spent` meters every reply, including the rejected ones.
+    async fn summarize(
+        &self,
+        input: &CompactionInput<'_>,
+        prompt: String,
+        spent: &mut TokenUsage,
+    ) -> Result<String> {
+        let (mut history, correction) = match input {
+            CompactionInput::Messages(thread) => (thread.to_vec(), MISSING_SUMMARY_CORRECTION),
+            CompactionInput::Transcript(_) => (Vec::new(), WRAP_SUMMARY_CORRECTION),
+        };
+        let mut prompt = Message::user(prompt);
+        let mut rejected = String::new();
+        for _ in 0..=COMPACTION_MAX_CORRECTIONS {
+            let response = throttled_completion(
+                self.semaphore,
+                &self.client,
+                self.completion(history.clone(), prompt.clone()),
             )
             .await?;
-            info!("rendered transcript compaction succeeded");
-            Ok(outcome)
+            spent.add(response.usage);
+            rejected = response.text();
+            if let Some(summary) = extract_tag(&rejected, SUMMARY_TAG) {
+                return Ok(summary);
+            }
+            history.push(prompt);
+            history.push(response.message());
+            prompt = Message::user(correction);
         }
-    }
-}
-
-async fn run_compaction(
-    semaphore: &Semaphore,
-    client: &Arc<dyn LLMClientDyn>,
-    model: CompactionModel<'_>,
-    system_prompt: &str,
-    input: CompactionInput<'_>,
-    turn: usize,
-    usage: TokenUsage,
-) -> Result<CompactionOutcome> {
-    let prompt = build_compaction_prompt(&input, system_prompt, turn, usage);
-    let response = throttled_completion(
-        semaphore,
-        client,
-        compaction_completion(
-            model,
-            history_for_initial_request(&input),
-            Message::user(prompt.clone()),
-        ),
-    )
-    .await?;
-
-    match extract_summary(&response) {
-        Some(summary) => Ok(CompactionOutcome {
-            usage: response.usage,
-            summary,
-            trigger_usage: usage,
-        }),
-        None => {
-            let attempt = InitialAttempt {
-                prompt,
-                response,
-                correction_mode: correction_mode(&input),
-            };
-            run_corrections(semaphore, client, model, &input, usage, attempt).await
-        }
-    }
-}
-
-struct InitialAttempt {
-    prompt: String,
-    response: CompletionResponse,
-    correction_mode: CorrectionMode,
-}
-
-async fn run_corrections(
-    semaphore: &Semaphore,
-    client: &Arc<dyn LLMClientDyn>,
-    model: CompactionModel<'_>,
-    input: &CompactionInput<'_>,
-    trigger_usage: TokenUsage,
-    attempt: InitialAttempt,
-) -> Result<CompactionOutcome> {
-    let InitialAttempt {
-        prompt: original_prompt,
-        response: initial_response,
-        correction_mode,
-    } = attempt;
-    let correction = correction_prompt(&correction_mode);
-    let mut history = correction_history(input, original_prompt, initial_response.message());
-    let mut previous = initial_response;
-
-    for _ in 0..COMPACTION_MAX_CORRECTIONS {
-        let next = throttled_completion(
-            semaphore,
-            client,
-            compaction_completion(
-                model,
-                history.clone(),
-                Message::user(correction.to_string()),
+        match input {
+            CompactionInput::Messages(_) => eyre::bail!(
+                "compaction output missing <summary> block after {COMPACTION_MAX_CORRECTIONS} corrections: {rejected}"
             ),
-        )
-        .await?;
-        match extract_summary(&next) {
-            Some(summary) => {
-                return Ok(CompactionOutcome {
-                    usage: next.usage,
-                    summary,
-                    trigger_usage,
-                });
-            }
-            None => {
-                history.push(next.message());
-                history.push(Message::user(correction.to_string()));
-                previous = next;
-            }
+            CompactionInput::Transcript(_) => eyre::bail!(
+                "rendered compaction also failed to produce <summary> block: {rejected}"
+            ),
         }
     }
 
-    match correction_mode {
-        CorrectionMode::MissingSummary => Err(eyre::eyre!(
-            "compaction output missing <summary> block after {COMPACTION_MAX_CORRECTIONS} corrections: {}",
-            previous.text()
-        )),
-        CorrectionMode::WrapSummary => Err(eyre::eyre!(
-            "rendered compaction also failed to produce <summary> block: {}",
-            previous.text()
-        )),
-    }
-}
-
-fn compaction_completion(
-    model: CompactionModel<'_>,
-    history: Vec<Message>,
-    prompt: Message,
-) -> Completion {
-    Completion {
-        model: model.model.to_string(),
-        prompt,
-        preamble: Some(COMPACTION_SYSTEM_PROMPT.to_string()),
-        history,
-        tools: Vec::new(),
-        tool_choice: Some(ToolChoice::None),
-        // Unset (the default) leaves the summary's length to the instructions.
-        max_tokens: model.max_tokens,
-        additional_params: None,
-        reasoning: None,
-        cache_breakpoints: CacheBreakpoints::None,
-    }
-}
-
-fn history_for_initial_request(input: &CompactionInput<'_>) -> Vec<Message> {
-    match input {
-        CompactionInput::Messages(thread) => thread.to_vec(),
-        CompactionInput::Transcript(_) => Vec::new(),
-    }
-}
-
-fn correction_history(
-    input: &CompactionInput<'_>,
-    original_prompt: String,
-    assistant_message: Message,
-) -> Vec<Message> {
-    let mut history = history_for_initial_request(input);
-    history.push(Message::user(original_prompt));
-    history.push(assistant_message);
-    history
-}
-
-fn correction_mode(input: &CompactionInput<'_>) -> CorrectionMode {
-    match input {
-        CompactionInput::Messages(_) => CorrectionMode::MissingSummary,
-        CompactionInput::Transcript(_) => CorrectionMode::WrapSummary,
-    }
-}
-
-fn correction_prompt(mode: &CorrectionMode) -> &'static str {
-    match mode {
-        CorrectionMode::MissingSummary => MISSING_SUMMARY_CORRECTION,
-        CorrectionMode::WrapSummary => WRAP_SUMMARY_CORRECTION,
+    fn completion(&self, history: Vec<Message>, prompt: Message) -> Completion {
+        Completion {
+            model: self.model.to_string(),
+            prompt,
+            preamble: Some(COMPACTION_SYSTEM_PROMPT.to_string()),
+            history,
+            tools: Vec::new(),
+            tool_choice: Some(ToolChoice::None),
+            // Unset (the default) leaves the summary's length to the instructions.
+            max_tokens: self.max_tokens,
+            additional_params: None,
+            reasoning: None,
+            cache_breakpoints: CacheBreakpoints::None,
+        }
     }
 }
 
@@ -306,10 +194,6 @@ The agent's original role prompt follows, for reference when judging what is vit
 This compaction is happening before turn {turn}. Context size at compaction: {} input, {} output, {} total tokens.",
         usage.input_tokens, usage.output_tokens, usage.total_tokens
     )
-}
-
-fn extract_summary(response: &CompletionResponse) -> Option<String> {
-    extract_tag(&response.text(), SUMMARY_TAG)
 }
 
 fn render_history_as_text(history: &[Message]) -> String {
@@ -377,10 +261,15 @@ fn extract_tag(text: &str, tag: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::CompletionResponse;
     use crate::scripted::{script_client, turn};
 
     fn reply(text: &str) -> Result<CompletionResponse> {
-        turn(vec![AssistantContent::text(text)], 10)
+        costing(text, 1)
+    }
+
+    fn costing(text: &str, input_tokens: u64) -> Result<CompletionResponse> {
+        turn(vec![AssistantContent::text(text)], input_tokens)
     }
 
     fn thread() -> Vec<Message> {
@@ -416,7 +305,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "pins a fix that lands in a later commit"]
     async fn corrections_replay_the_exchange_in_order() {
         let (outcome, history, prompt, requests) = compact(vec![
             reply("no tags"),
@@ -449,14 +337,18 @@ mod tests {
     #[tokio::test]
     async fn a_failed_in_context_pass_restarts_from_a_rendered_transcript() {
         let (outcome, _, _, requests) = compact(vec![
-            reply("no tags"),
+            costing("no tags", 1),
             Err(eyre::eyre!("provider down")),
-            reply("no tags either"),
-            reply("<summary>from transcript</summary>"),
+            costing("no tags either", 10),
+            costing("<summary>from transcript</summary>", 100),
         ])
         .await;
 
-        assert_eq!(outcome.unwrap().summary, "from transcript");
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.summary, "from transcript");
+        // the rejected replies were paid for too
+        assert_eq!(outcome.usage.input_tokens, 111);
+        assert_eq!(outcome.usage.output_tokens, 3);
         assert_eq!(requests.len(), 4);
         assert!(requests[2].history.is_empty());
         let transcript = requests[2].prompt.rag_text().unwrap();
@@ -480,20 +372,5 @@ mod tests {
         assert!(outcome.err().unwrap().to_string().ends_with("reply 5"));
         assert_eq!(history, thread());
         assert_eq!(prompt, Message::user("pending"));
-    }
-
-    #[tokio::test]
-    #[ignore = "pins a fix that lands in a later commit"]
-    async fn usage_includes_the_replies_that_were_rejected_on_the_way() {
-        let (outcome, ..) = compact(vec![
-            reply("no tags"),
-            Err(eyre::eyre!("provider down")),
-            reply("no tags either"),
-            reply("<summary>ok</summary>"),
-        ])
-        .await;
-        let usage = outcome.unwrap().usage;
-        assert_eq!((usage.input_tokens, usage.output_tokens), (30, 3));
-        assert_eq!(usage.total_tokens, 33);
     }
 }
