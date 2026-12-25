@@ -433,7 +433,7 @@ Reviewers automatically load project context from `CLAUDE.md` or `AGENTS.md` if 
 ## Adding a new provider
 
 1. Add a variant to `ProviderType` in `config.rs` with a `#[serde(rename = "...")]`
-2. Add a new arm to `provider_from_config` in `review.rs`
+2. Add a new arm to `provider_from_config` in `provider.rs`
 3. Add a new variant to `LLMProvider` in `llm.rs` and implement `client_from_env`
 4. Implement `LLMClient` for the provider's client type
 
