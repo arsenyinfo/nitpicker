@@ -370,27 +370,19 @@ mod tests {
     }
 
     #[test]
-    fn json_output_disables_terminal_titles_even_inside_a_pty() {
-        assert!(!terminal_title_enabled(
-            crate::output::OutputFormat::Json,
-            true,
-            Some("xterm-256color")
-        ));
-        assert!(terminal_title_enabled(
-            crate::output::OutputFormat::Text,
-            true,
-            Some("xterm-256color")
-        ));
-    }
-
-    #[test]
-    fn terminal_title_excludes_terms_without_window_titles() {
-        for term in ["dumb", "linux"] {
-            assert!(!terminal_title_enabled(
-                crate::output::OutputFormat::Text,
-                true,
-                Some(term)
-            ));
+    fn terminal_title_needs_text_output_and_a_term_with_window_titles() {
+        use crate::output::OutputFormat::{Json, Text};
+        for (format, term, enabled) in [
+            (Json, "xterm-256color", false),
+            (Text, "xterm-256color", true),
+            (Text, "dumb", false),
+            (Text, "linux", false),
+        ] {
+            assert_eq!(
+                terminal_title_enabled(format, true, Some(term)),
+                enabled,
+                "{format:?} {term}"
+            );
         }
     }
 

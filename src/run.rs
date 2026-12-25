@@ -266,27 +266,21 @@ mod tests {
     }
 
     #[test]
-    fn failure_record_keeps_run_metadata_and_configured_model() {
-        let err = eyre::eyre!("provider down");
-        let record = serde_json::to_value(failure_record(base_record(), &err)).unwrap();
-        let mut expected = serde_json::to_value(base_record()).unwrap();
-        expected["error"] = serde_json::Value::String(bounded_error_string(&err));
-        assert_eq!(record, expected);
-    }
+    fn outcome_records_change_only_their_own_fields() {
+        let base = || serde_json::to_value(base_record()).unwrap();
 
-    #[test]
-    fn success_record_reports_the_route_that_answered() {
-        let record = serde_json::to_value(success_record(
-            base_record(),
-            "fallback-route".to_string(),
-            "final".to_string(),
-        ))
-        .unwrap();
-        let mut expected = serde_json::to_value(base_record()).unwrap();
-        expected["model"] = "fallback-route".into();
-        expected["text"] = "final".into();
-        assert_eq!(record, expected);
-        assert!(record.get("error").is_none());
+        let err = eyre::eyre!("provider down");
+        let mut failed = base();
+        failed["error"] = "provider down".into();
+        let record = failure_record(base_record(), &err);
+        assert_eq!(serde_json::to_value(record).unwrap(), failed);
+
+        let mut succeeded = base();
+        succeeded["model"] = "fallback-route".into();
+        succeeded["text"] = "final".into();
+        assert!(succeeded.get("error").is_none());
+        let record = success_record(base_record(), "fallback-route".into(), "final".into());
+        assert_eq!(serde_json::to_value(record).unwrap(), succeeded);
     }
 
     #[test]

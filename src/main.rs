@@ -854,14 +854,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn git_discovers_primary_and_linked_worktree_roots() {
-        let dir = tempfile::tempdir().unwrap();
-        let primary = dir.path().join("primary");
-        std::fs::create_dir(&primary).unwrap();
-        run_git(&primary, &["init", "-b", "main"]).unwrap();
+    fn commit(repo: &Path, msg: &str) -> String {
+        run_git(repo, &["add", "--all"]).unwrap();
         run_git(
-            &primary,
+            repo,
             &[
                 "-c",
                 "user.name=Test",
@@ -870,10 +866,21 @@ mod tests {
                 "commit",
                 "--allow-empty",
                 "-m",
-                "initial",
+                msg,
             ],
         )
         .unwrap();
+        let head = run_git(repo, &["rev-parse", "HEAD"]).unwrap();
+        head.trim().to_string()
+    }
+
+    #[test]
+    fn git_discovers_primary_and_linked_worktree_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary");
+        std::fs::create_dir(&primary).unwrap();
+        run_git(&primary, &["init", "-b", "main"]).unwrap();
+        commit(&primary, "initial");
 
         let linked = dir.path().join("linked");
         run_git(
@@ -903,35 +910,11 @@ mod tests {
     fn base_branch_prefers_origin_only_when_local_is_behind_it() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        let commit = |msg: &str| {
-            run_git(
-                repo,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "--allow-empty",
-                    "-m",
-                    msg,
-                ],
-            )
-            .unwrap()
-        };
-        let sha = || {
-            run_git(repo, &["rev-parse", "HEAD"])
-                .unwrap()
-                .trim()
-                .to_string()
-        };
         run_git(repo, &["init", "-b", "main"]).unwrap();
-        commit("a");
-        let a = sha();
-        commit("b");
-        let b = sha();
+        let a = commit(repo, "a");
+        let b = commit(repo, "b");
         run_git(repo, &["switch", "-c", "feature"]).unwrap();
-        commit("c");
+        commit(repo, "c");
         let revision = |remote: Option<&str>| {
             match remote {
                 Some(sha) => run_git(repo, &["update-ref", "refs/remotes/origin/main", sha]),
@@ -959,45 +942,11 @@ mod tests {
         let repo = dir.path();
         run_git(repo, &["init", "-b", "main"]).unwrap();
         std::fs::write(repo.join("base.txt"), "base\n").unwrap();
-        run_git(repo, &["add", "base.txt"]).unwrap();
-        run_git(
-            repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-m",
-                "initial",
-            ],
-        )
-        .unwrap();
-        let base_sha = run_git(repo, &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_string();
+        let base_sha = commit(repo, "initial");
 
         run_git(repo, &["switch", "-c", "feature"]).unwrap();
         std::fs::write(repo.join("committed.txt"), "committed\n").unwrap();
-        run_git(repo, &["add", "committed.txt"]).unwrap();
-        run_git(
-            repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-m",
-                "feature",
-            ],
-        )
-        .unwrap();
-        let head_sha = run_git(repo, &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_string();
+        let head_sha = commit(repo, "feature");
         std::fs::write(repo.join("committed.txt"), "working tree\n").unwrap();
         std::fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
 
@@ -1027,37 +976,11 @@ mod tests {
         let repo = dir.path();
         run_git(repo, &["init", "-b", "main"]).unwrap();
         std::fs::write(repo.join("base.txt"), "base\n").unwrap();
-        run_git(repo, &["add", "base.txt"]).unwrap();
-        run_git(
-            repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-m",
-                "base",
-            ],
-        )
-        .unwrap();
+        commit(repo, "base");
 
         run_git(repo, &["switch", "--orphan", "feature"]).unwrap();
         std::fs::write(repo.join("feature.txt"), "feature\n").unwrap();
-        run_git(repo, &["add", "--all"]).unwrap();
-        run_git(
-            repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-m",
-                "feature",
-            ],
-        )
-        .unwrap();
+        commit(repo, "feature");
 
         assert!(run_git(repo, &["merge-base", "main", "HEAD"]).is_err());
         let context = detect_diff_context(repo, None).unwrap();
@@ -1105,24 +1028,7 @@ mod tests {
         let repo = dir.path();
         let commit_file = |name: &str, body: &str, msg: &str| {
             std::fs::write(repo.join(name), body).unwrap();
-            run_git(repo, &["add", name]).unwrap();
-            run_git(
-                repo,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "-m",
-                    msg,
-                ],
-            )
-            .unwrap();
-            run_git(repo, &["rev-parse", "HEAD"])
-                .unwrap()
-                .trim()
-                .to_string()
+            commit(repo, msg)
         };
 
         run_git(repo, &["init", "-b", "main"]).unwrap();

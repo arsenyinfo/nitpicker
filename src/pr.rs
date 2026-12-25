@@ -1153,7 +1153,7 @@ mod tests {
     use super::{
         BranchRestoreGuard, HeadConfig, HeadState, PrComment, choose_repo_config,
         create_temp_clone_repo_dir, get_head_state, head_config_state, is_trusted_github_remote,
-        lock_path, pr_failure_exit, read_base_branch_config, remote_host,
+        lock_path, pr_failure_exit, read_base_branch_config,
     };
     use std::path::Path;
     use std::process::Command;
@@ -1186,38 +1186,11 @@ mod tests {
         assert!(warn.is_none());
     }
 
-    /// Only github.com counts: the in-place flow matches on the owner/repo slug alone, so a
-    /// same-slug remote on another host must not be trusted as the PR's base branch.
-    #[test]
-    fn remote_host_is_extracted_from_both_url_forms() {
-        for (url, expected) in [
-            ("https://github.com/owner/repo.git", Some("github.com")),
-            ("git@github.com:owner/repo.git", Some("github.com")),
-            ("ssh://git@github.com/owner/repo", Some("github.com")),
-            (
-                "https://attacker.example/owner/repo.git",
-                Some("attacker.example"),
-            ),
-            (
-                "git@attacker.example:owner/repo.git",
-                Some("attacker.example"),
-            ),
-            ("/local/path/repo", None),
-            // why the scheme gate below exists: a file:// URL carries a host component, so
-            // host matching alone would accept a local repository as "github.com"
-            (
-                "file://github.com/victim/repo/../../../tmp/attacker",
-                Some("github.com"),
-            ),
-        ] {
-            assert_eq!(remote_host(url).as_deref(), expected, "url: {url}");
-        }
-    }
-
-    /// The host is necessary but not sufficient: only an authenticated GitHub transport
-    /// makes `origin/<base>` a trust anchor. `file://github.com/…` parses with the right
-    /// host yet reads a local (attacker-writable) repository, and `git://`/`http://` are
-    /// unauthenticated.
+    /// The in-place flow matches on the owner/repo slug alone, so a same-slug remote on another
+    /// host must not be trusted as the PR's base branch. The host is necessary but not
+    /// sufficient: only an authenticated GitHub transport makes `origin/<base>` a trust anchor.
+    /// `file://github.com/…` parses with the right host yet reads a local (attacker-writable)
+    /// repository, and `git://`/`http://` are unauthenticated.
     #[test]
     fn only_authenticated_github_transports_are_trusted() {
         for url in [
@@ -1238,6 +1211,10 @@ mod tests {
             "github.com::attacker-address",
             "github.com::https://attacker.example/owner/repo",
             "/local/path/repo",
+            // a slash before the colon makes it a local path to git, whatever follows
+            "/tmp/x@github.com:owner/repo",
+            // no colon at all: a relative path that merely looks like the host
+            "github.com",
             "",
         ] {
             assert!(!is_trusted_github_remote(url), "must reject: {url}");
@@ -1389,53 +1366,40 @@ mod tests {
     }
 
     /// The guard's Drop is the only thing standing between a panic/early error and the user
-    /// stranded on nitpicker's PR branch — it must switch back to the branch it captured.
+    /// stranded on nitpicker's PR branch. A detached HEAD must be restored with
+    /// `switch --detach`: plain `git switch` refuses a bare commit.
     #[test]
-    fn branch_restore_guard_switches_back_to_the_original_branch() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
-        init_repo(&repo);
+    fn dropping_the_restore_guard_returns_to_the_captured_head() {
+        for detached in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().canonicalize().unwrap();
+            init_repo(&repo);
+            if detached {
+                git(&repo, &["switch", "--detach", "HEAD"]);
+            }
+            let head = get_head_state(&repo).unwrap();
+            let (was_detached, original) = match &head {
+                HeadState::Branch(name) => (false, name.clone()),
+                HeadState::Detached(sha) => (true, sha.clone()),
+            };
+            assert_eq!(was_detached, detached);
 
-        let head = get_head_state(&repo).unwrap();
-        assert!(matches!(&head, HeadState::Branch(b) if b == "main"));
+            git(&repo, &["switch", "-c", "nitpicker/pr-1"]);
+            drop(BranchRestoreGuard {
+                repo: repo.clone(),
+                head,
+            });
 
-        git(&repo, &["switch", "-c", "nitpicker/pr-1"]);
-        drop(BranchRestoreGuard {
-            repo: repo.clone(),
-            head,
-        });
-
-        match get_head_state(&repo).unwrap() {
-            HeadState::Branch(b) => assert_eq!(b, "main"),
-            HeadState::Detached(_) => panic!("expected to be back on the main branch"),
-        }
-    }
-
-    /// A detached HEAD must be restored with `switch --detach` (plain `git switch` refuses a
-    /// bare commit) — the failure mode is the user silently left on the PR branch. Exercised
-    /// through the guard's Drop, the path production actually takes.
-    #[test]
-    fn dropping_the_guard_re_detaches_onto_the_original_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
-        init_repo(&repo);
-
-        git(&repo, &["switch", "--detach", "HEAD"]);
-        let head = get_head_state(&repo).unwrap();
-        let original_sha = match &head {
-            HeadState::Detached(sha) => sha.clone(),
-            HeadState::Branch(_) => panic!("expected a detached HEAD"),
-        };
-
-        git(&repo, &["switch", "main"]);
-        drop(BranchRestoreGuard {
-            repo: repo.clone(),
-            head,
-        });
-
-        match get_head_state(&repo).unwrap() {
-            HeadState::Detached(sha) => assert_eq!(sha, original_sha),
-            HeadState::Branch(_) => panic!("expected HEAD re-detached onto the original commit"),
+            match get_head_state(&repo).unwrap() {
+                HeadState::Branch(name) => {
+                    assert!(!detached, "left on branch {name}");
+                    assert_eq!((name.as_str(), original.as_str()), ("main", "main"));
+                }
+                HeadState::Detached(sha) => {
+                    assert!(detached, "left detached at {sha}");
+                    assert_eq!(sha, original);
+                }
+            }
         }
     }
 

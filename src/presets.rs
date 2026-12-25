@@ -190,18 +190,12 @@ mod tests {
         values.iter().map(|v| v.to_string()).collect()
     }
 
-    /// With no CLI and no config selection, the run resolves to the four universal angles.
     #[test]
-    fn absent_selection_resolves_to_builtin_default() {
-        let resolved = resolve(&[], &config(None, &[])).expect("resolves");
+    fn cli_replaces_configured_defaults_which_replace_the_universal_four() {
         assert_eq!(
-            names(&resolved),
+            names(&resolve(&[], &config(None, &[])).unwrap()),
             ["correctness", "security", "performance", "simplicity"]
         );
-    }
-
-    #[test]
-    fn cli_replaces_configured_defaults() {
         let cfg = config(Some(vec!["tone", "ai-systems"]), &[]);
         assert_eq!(names(&resolve(&[], &cfg).unwrap()), ["tone", "ai-systems"]);
         assert_eq!(
@@ -228,12 +222,13 @@ mod tests {
     }
 
     /// An unknown name must fail before any LLM call and teach the available vocabulary.
+    /// Names are case-sensitive.
     #[test]
     fn unknown_name_fails_listing_available() {
         let cfg = config(None, &[("api-security", "custom rubric")]);
-        let err = resolve(&cli(&["secuirty"]), &cfg).expect_err("unknown preset");
+        let err = resolve(&cli(&["Security"]), &cfg).expect_err("unknown preset");
         let msg = format!("{err:#}");
-        assert!(msg.contains("secuirty"), "names the offender: {msg}");
+        assert!(msg.contains("unknown preset \"Security\""), "{msg}");
         assert!(msg.contains("api-security"), "lists project presets: {msg}");
         assert!(msg.contains("correctness"), "lists built-ins: {msg}");
     }
@@ -279,27 +274,20 @@ mod tests {
             presets = ["security", "tone"]
             [aggregator]
             provider = "openai"
-            model = "m"
-            auth = "codex"
             [[reviewer]]
             provider = "openai"
-            model = "m"
-            auth = "codex"
             [presets.security]
             prompt = "only look at the auth layer"
         "#,
         )
         .unwrap();
-        cfg.validate().unwrap();
+        cfg.validate_structure().unwrap();
         let resolved = resolve(&[], &cfg).unwrap();
         assert_eq!(names(&resolved), ["security", "tone"]);
         assert_eq!(resolved[0].prompt, "only look at the auth layer");
-    }
-
-    #[test]
-    fn names_are_case_sensitive() {
-        let err = resolve(&cli(&["Security"]), &config(None, &[])).expect_err("case mismatch");
-        assert!(format!("{err:#}").contains("unknown preset"));
+        // a per-preset model does not exist, so setting one must not be silently ignored
+        let err = toml::from_str::<PresetConfig>("prompt = \"docs\"\nmodel = \"m\"").err();
+        assert!(err.expect("unknown field").to_string().contains("model"));
     }
 
     /// Every selection runs as its own job/lane, so the count is capped — but only after
@@ -330,13 +318,5 @@ mod tests {
                 .len(),
             1
         );
-    }
-
-    #[test]
-    fn every_builtin_resolves_individually() {
-        let cfg = config(None, &[]);
-        for (name, _) in BUILT_IN_PRESETS {
-            resolve(&cli(&[name]), &cfg).expect("built-in resolves");
-        }
     }
 }

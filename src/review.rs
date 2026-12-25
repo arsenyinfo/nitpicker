@@ -688,23 +688,15 @@ mod tests {
         );
     }
 
-    /// Duplicate reviewer names must stay distinguishable in report headings and progress —
-    /// the aggregator attributes reports by label alone.
+    /// The aggregator attributes reports by label alone, so duplicate names are indexed and a
+    /// crafted name embedding that suffix falls back to the job ordinal.
     #[test]
-    fn duplicate_reviewer_names_get_indexed_labels() {
-        let ps = presets(&["security"]);
-        let jobs = plan_jobs(&["claude", "claude"], Some(&ps));
-        assert_eq!(jobs[0].label, "security · claude #1");
-        assert_eq!(jobs[1].label, "security · claude #2");
-    }
-
-    /// A crafted reviewer name that embeds the dedup suffix cannot force two jobs to share
-    /// a label — the job-ordinal fallback keeps the full set unique.
-    #[test]
-    fn crafted_names_cannot_collide_labels() {
+    fn duplicate_and_crafted_reviewer_names_get_distinct_labels() {
         let ps = presets(&["security"]);
         let jobs = plan_jobs(&["claude", "claude", "claude #2"], Some(&ps));
-        assert!(all_unique(jobs.iter().map(|j| j.label.clone())));
+        assert_eq!(jobs[0].label, "security · claude #1");
+        assert_eq!(jobs[1].label, "security · claude #2");
+        assert_eq!(jobs[2].label, "security · claude #2 (3)");
     }
 
     /// Preset and reviewer names that sanitize identically must still produce distinct

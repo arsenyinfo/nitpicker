@@ -671,29 +671,23 @@ mod tests {
         );
     }
 
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
     fn repo_with_commit() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        for args in [
-            &["init", "--quiet"][..],
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "--quiet",
-                "--allow-empty",
-                "-m",
-                "base",
-            ],
-        ] {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
+        git(dir.path(), &["init", "--quiet"]);
+        git(
+            dir.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "base"],
+        );
         dir
     }
 
@@ -714,22 +708,10 @@ mod tests {
             change_summary(dir.path(), start.as_ref()).await,
             "no changes in the working tree\n"
         );
-        let status = std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "--quiet",
-                "--allow-empty",
-                "-m",
-                "coder change",
-            ])
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        git(
+            dir.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "coder change"],
+        );
         std::fs::write(dir.path().join("left.txt"), "x").unwrap();
         let summary = change_summary(dir.path(), start.as_ref()).await;
         let lines: Vec<&str> = summary.lines().collect();
@@ -741,12 +723,7 @@ mod tests {
     #[tokio::test]
     async fn change_summary_handles_unborn_and_rewound_heads() {
         let unborn = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(unborn.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        git(unborn.path(), &["init", "--quiet"]);
         assert_eq!(
             change_summary(unborn.path(), None).await,
             "no changes in the working tree\n"
@@ -754,18 +731,12 @@ mod tests {
 
         let dir = repo_with_commit();
         let base = git_head(dir.path()).await.unwrap().unwrap();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        };
-        git(&["commit", "--quiet", "--allow-empty", "-m", "second"]);
+        git(
+            dir.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "second"],
+        );
         let start = git_head(dir.path()).await.unwrap();
-        git(&["reset", "--quiet", "--hard", &base]);
+        git(dir.path(), &["reset", "--quiet", "--hard", &base]);
         assert_eq!(
             change_summary(dir.path(), start.as_ref()).await,
             format!(

@@ -110,7 +110,7 @@ fn config_precedence_is_explicit_then_repo_then_global_without_credentials() {
 }
 
 #[test]
-fn missing_or_malformed_explicit_config_does_not_fall_back() {
+fn missing_explicit_config_does_not_fall_back() {
     let fixture = Fixture::new();
     fs::write(fixture.repo.join("nitpicker.toml"), config("repo")).unwrap();
     fs::write(&fixture.global, config("global")).unwrap();
@@ -118,49 +118,39 @@ fn missing_or_malformed_explicit_config_does_not_fall_back() {
     let error = fixture.error(Some(&fixture.explicit));
     assert!(error.contains("failed to read config"), "{error}");
     assert!(error.contains("explicit.toml"), "{error}");
-
-    fs::write(&fixture.explicit, "[malformed").unwrap();
-    let error = fixture.error(Some(&fixture.explicit));
-    assert!(error.contains("invalid config"), "{error}");
-    assert!(!error.contains("unknown preset"), "{error}");
 }
 
 #[test]
-fn malformed_repo_config_does_not_fall_back_to_global() {
-    let fixture = Fixture::new();
-    fs::write(fixture.repo.join("nitpicker.toml"), "[malformed").unwrap();
-    fs::write(&fixture.global, config("global")).unwrap();
-
-    let error = fixture.error(None);
-    assert!(error.contains("invalid config"), "{error}");
-    assert!(!error.contains("unknown preset"), "{error}");
-}
-
-#[test]
-fn absent_and_malformed_global_configs_report_distinct_failures() {
-    let fixture = Fixture::new();
-    let error = fixture.error(None);
-    assert!(error.contains("no config found"), "{error}");
-
-    fs::write(&fixture.global, "[malformed").unwrap();
-    let error = fixture.error(None);
-    assert!(error.contains("invalid config"), "{error}");
-}
-
-#[test]
-fn every_config_source_checks_structure_before_presets_and_credentials() {
+fn broken_config_at_any_source_fails_before_fallback_presets_and_credentials() {
     let fixture = Fixture::new();
     let repo_config = fixture.repo.join("nitpicker.toml");
     let invalid = format!("{}max_tokens = 0\n", config("invalid-structure"));
-    for path in [&fixture.explicit, &repo_config, &fixture.global] {
-        fs::write(path, &invalid).unwrap();
+    let sources = [&fixture.explicit, &repo_config, &fixture.global];
+    for path in sources {
+        fs::write(path, config("valid")).unwrap();
+    }
+    // Sources are in precedence order: while one is broken, every later one is still valid.
+    for path in sources {
         let explicit = (path == &fixture.explicit).then_some(path.as_path());
-        let error = fixture.error(explicit);
-        assert!(error.contains("max_tokens"), "{error}");
-        assert!(!error.contains("unknown preset"), "{error}");
-        assert!(!error.contains("NITPICKER_CONFIG_TEST_KEY"), "{error}");
+        for (content, expected) in [
+            ("[malformed", "invalid config"),
+            (invalid.as_str(), "max_tokens"),
+        ] {
+            fs::write(path, content).unwrap();
+            let error = fixture.error(explicit);
+            assert!(error.contains(expected), "{path:?}: {error}");
+            for later_stage in [
+                "no config found",
+                "unknown preset",
+                "NITPICKER_CONFIG_TEST_KEY",
+            ] {
+                assert!(!error.contains(later_stage), "{path:?}: {error}");
+            }
+        }
         fs::remove_file(path).unwrap();
     }
+    let error = fixture.error(None);
+    assert!(error.contains("no config found"), "{error}");
 }
 
 #[test]

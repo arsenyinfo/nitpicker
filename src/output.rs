@@ -347,28 +347,17 @@ mod tests {
     }
 
     #[test]
-    fn partial_review_note_is_absent_when_nothing_failed() {
-        let report = "No findings. Great job! 🎉".to_string();
-        assert_eq!(
-            with_partial_review_note(
-                report.clone(),
-                0,
-                4,
-                "review jobs",
-                &[coverage("security", 1, 1)]
-            ),
-            report
-        );
-    }
-
-    #[test]
-    fn partial_review_note_names_unreviewed_presets_only() {
+    fn partial_review_note_appears_only_on_failure_and_names_unreviewed_presets() {
         let report = "No findings. Great job! 🎉".to_string();
         let cov = [
             coverage("correctness", 2, 1),
             coverage("security", 1, 0),
             coverage("tone", 1, 0),
         ];
+        assert_eq!(
+            with_partial_review_note(report.clone(), 0, 4, "review jobs", &cov),
+            report
+        );
         assert_eq!(
             with_partial_review_note(report.clone(), 3, 4, "review jobs", &cov),
             "> ⚠️ Partial review: 3 of 4 review jobs failed. Not reviewed: security, tone.\n\n\
@@ -397,19 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_add_folds_tokens_and_subagents() {
-        let mut report = UsageReport::default();
-        report.add(usage_of(100, 30, 80, 20), 2);
-        report.add(usage_of(10, 5, 4, 0), 1);
-        assert_eq!(report.input_tokens, 110);
-        assert_eq!(report.output_tokens, 35);
-        assert_eq!(report.total_tokens, 145);
-        assert_eq!(report.cached_input_tokens, 84);
-        assert_eq!(report.cache_creation_input_tokens, 20);
-        assert_eq!(report.subagents_spawned, 3);
-    }
-
-    #[test]
     fn usage_add_saturates_token_overflow() {
         let mut usage = UsageReport {
             input_tokens: u64::MAX,
@@ -422,7 +398,8 @@ mod tests {
     #[test]
     fn ok_envelope_serializes_usage_and_preset_coverage() {
         let mut report = UsageReport::default();
-        report.add(usage_of(120_000, 8_000, 96_000, 12_000), 6);
+        report.add(usage_of(100_000, 5_000, 80_000, 12_000), 4);
+        report.add(usage_of(20_000, 3_000, 16_000, 0), 2);
         let envelope = PrReviewOutput {
             schema_version: SCHEMA_VERSION,
             status: Status::Ok,
@@ -431,18 +408,7 @@ mod tests {
             models: None,
             presets: Some(vec!["security".into(), "tone".into()]),
             degraded: Some(true),
-            coverage: Some(vec![
-                PresetCoverage {
-                    preset: "security".to_string(),
-                    attempted: 2,
-                    succeeded: 1,
-                },
-                PresetCoverage {
-                    preset: "tone".to_string(),
-                    attempted: 2,
-                    succeeded: 0,
-                },
-            ]),
+            coverage: Some(vec![coverage("security", 2, 1), coverage("tone", 2, 0)]),
             report_markdown: None,
             usage: Some(report),
             comment_posted: false,

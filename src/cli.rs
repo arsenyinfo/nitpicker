@@ -242,19 +242,20 @@ mod tests {
         Args::command().debug_assert();
     }
 
-    fn parse(argv: &[&str]) -> Args {
-        Args::try_parse_from(argv).expect("argv parses")
+    fn try_parse(argv: &str) -> Result<Args, clap::Error> {
+        Args::try_parse_from(argv.split_whitespace())
+    }
+
+    fn parse(argv: &str) -> Args {
+        try_parse(argv).expect("argv parses")
     }
 
     #[test]
     fn context_files_merge_in_cli_order_for_ask_pr_and_build() {
-        for command in ["ask", "pr", "build"] {
-            let mut argv = vec!["nitpicker", "--context-file", "/a", command];
-            if command != "pr" {
-                argv.push("topic");
-            }
-            argv.extend(["--context-file", "/b"]);
-            let args = parse(&argv);
+        for command in ["ask topic", "pr", "build topic"] {
+            let args = parse(&format!(
+                "nitpicker --context-file /a {command} --context-file /b"
+            ));
             let context = match args.command.as_ref().unwrap() {
                 Command::Ask { context, .. } | Command::Build { context, .. } => context,
                 Command::Pr(pr) => &pr.context,
@@ -270,32 +271,34 @@ mod tests {
 
     #[test]
     fn global_scalars_land_in_common_from_either_side_of_the_subcommand() {
-        let args = parse(&["nitpicker", "-v", "--repo", "/x", "ask", "topic"]);
-        assert!(args.common.verbose);
-        assert_eq!(args.common.repo, PathBuf::from("/x"));
+        for argv in [
+            "nitpicker -v --repo /x ask topic",
+            "nitpicker ask topic --repo /x -v",
+        ] {
+            let args = parse(argv);
+            assert!(args.common.verbose, "{argv}");
+            assert_eq!(args.common.repo, PathBuf::from("/x"), "{argv}");
+        }
 
-        let args = parse(&["nitpicker", "ask", "topic", "--repo", "/x", "-v"]);
-        assert!(args.common.verbose);
-        assert_eq!(args.common.repo, PathBuf::from("/x"));
-
-        let args = parse(&["nitpicker", "pr", "--repo", "/x", "--config", "/c.toml"]);
+        let args = parse("nitpicker pr --repo /x --config /c.toml");
         assert!(!args.common.verbose);
         assert_eq!(args.common.repo, PathBuf::from("/x"));
         assert_eq!(args.common.config, Some(PathBuf::from("/c.toml")));
 
-        let args = parse(&["nitpicker", "--fallback", "ask", "topic"]);
-        assert!(args.common.fallback);
-        let args = parse(&["nitpicker", "pr", "--fallback"]);
-        assert!(args.common.fallback);
+        assert!(parse("nitpicker --fallback ask topic").common.fallback);
+        assert!(parse("nitpicker pr --fallback").common.fallback);
     }
 
     #[test]
-    fn subcommands_without_context_files_reject_the_flag() {
+    fn subcommands_reject_context_files_and_presets_they_do_not_use() {
         for argv in [
-            ["nitpicker", "reflect", "--context-file", "/a"],
-            ["nitpicker", "init", "--context-file", "/a"],
+            "nitpicker reflect --context-file /a",
+            "nitpicker init --context-file /a",
+            "nitpicker ask topic --preset security",
+            "nitpicker reflect --preset security",
+            "nitpicker init --preset security",
         ] {
-            assert!(Args::try_parse_from(argv).is_err());
+            assert!(try_parse(argv).is_err(), "{argv}");
         }
     }
 
@@ -304,81 +307,38 @@ mod tests {
     /// `--context-file`, and the reason `--preset` is not a clap `global`.
     #[test]
     fn presets_split_around_the_subcommand_merge_in_cli_order_with_commas_expanded() {
-        let args = parse(&[
-            "nitpicker",
-            "--preset",
-            "security,ml-rigor",
-            "pr",
-            "--preset",
-            "tone",
-        ]);
+        let args =
+            parse("nitpicker --preset security,ml-rigor --preset performance pr --preset tone");
         let Some(Command::Pr(pr)) = args.command else {
             panic!("expected pr subcommand");
         };
         assert_eq!(
             merged_presets(&args.presets, &pr.presets),
-            ["security", "ml-rigor", "tone"]
+            ["security", "ml-rigor", "performance", "tone"]
         );
-    }
-
-    #[test]
-    fn repeated_preset_flags_append_on_the_root_review_path() {
-        let args = parse(&["nitpicker", "--preset", "security", "--preset", "tone"]);
-        assert!(args.command.is_none());
-        assert_eq!(args.presets.preset, ["security", "tone"]);
-    }
-
-    #[test]
-    fn subcommands_without_presets_reject_the_flag() {
-        let cases: [&[&str]; 3] = [
-            &["nitpicker", "ask", "topic", "--preset", "security"],
-            &["nitpicker", "reflect", "--preset", "security"],
-            &["nitpicker", "init", "--preset", "security"],
-        ];
-        for argv in cases {
-            assert!(Args::try_parse_from(argv).is_err(), "argv: {argv:?}");
-        }
     }
 
     #[test]
     fn root_review_flags_before_a_subcommand_are_reported_not_dropped() {
-        let ignored = |argv: &[&str]| ignored_root_flags(&parse(argv));
-        assert_eq!(
-            ignored(&["nitpicker", "--alloy", "--rounds", "3", "build", "x"]),
-            ["--alloy", "--rounds"]
-        );
-        assert_eq!(
-            ignored(&[
-                "nitpicker",
-                "--max-turns",
-                "4",
-                "--context-file",
-                "a",
-                "build",
-                "x"
-            ]),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            ignored(&["nitpicker", "--max-turns", "4", "--prompt", "p", "ask", "x"]),
-            ["--prompt", "--max-turns"]
-        );
-        assert_eq!(
-            ignored(&["nitpicker", "--context-file", "a", "reflect"]),
-            ["--context-file"]
-        );
-        assert_eq!(
-            ignored(&[
-                "nitpicker",
-                "--alloy",
-                "--no-debate",
-                "--rounds",
-                "2",
-                "--max-turns",
-                "3"
-            ]),
-            Vec::<&str>::new()
-        );
+        let cases: [(&str, &[&str]); 5] = [
+            (
+                "nitpicker --alloy --rounds 3 build x",
+                &["--alloy", "--rounds"],
+            ),
+            ("nitpicker --max-turns 4 --context-file a build x", &[]),
+            (
+                "nitpicker --max-turns 4 --prompt p ask x",
+                &["--prompt", "--max-turns"],
+            ),
+            ("nitpicker --context-file a reflect", &["--context-file"]),
+            (
+                "nitpicker --alloy --no-debate --rounds 2 --max-turns 3",
+                &[],
+            ),
+        ];
+        for (argv, ignored) in cases {
+            assert_eq!(ignored_root_flags(&parse(argv)), ignored, "{argv}");
+        }
     }
 
     #[test]
@@ -394,34 +354,18 @@ mod tests {
             Command::Pr(pr) => (pr.no_debate, pr.alloy, pr.rounds, pr.max_turns),
             _ => unreachable!(),
         };
-        for subcommand in [vec!["ask", "topic"], vec!["pr"]] {
-            let mut argv = vec![
-                "nitpicker",
-                "--no-debate",
-                "--alloy",
-                "--rounds",
-                "9",
-                "--max-turns",
-                "7",
-            ];
-            argv.extend(subcommand.clone());
-            let args = parse(&argv);
+        for subcommand in ["ask topic", "pr"] {
+            let args = parse(&format!(
+                "nitpicker --no-debate --alloy --rounds 9 --max-turns 7 {subcommand}"
+            ));
             assert!(args.no_debate && args.alloy);
             assert_eq!((args.rounds, args.max_turns), (Some(9), Some(7)));
             let (no_debate, alloy, rounds, turns) = flags(args.command.unwrap());
             assert_eq!((no_debate, alloy, rounds, turns), (false, false, 5, None));
 
-            let mut argv = vec!["nitpicker"];
-            argv.extend(subcommand);
-            argv.extend([
-                "--no-debate",
-                "--alloy",
-                "--rounds",
-                "3",
-                "--max-turns",
-                "2",
-            ]);
-            let args = parse(&argv);
+            let args = parse(&format!(
+                "nitpicker {subcommand} --no-debate --alloy --rounds 3 --max-turns 2"
+            ));
             assert_eq!(
                 (args.no_debate, args.alloy, args.rounds, args.max_turns),
                 (false, false, None, None)
@@ -429,33 +373,23 @@ mod tests {
             let values = flags(args.command.unwrap());
             assert_eq!(values, (true, true, 3, Some(2)));
         }
-        for prefix in [
-            vec!["nitpicker"],
-            vec!["nitpicker", "ask", "topic"],
-            vec!["nitpicker", "pr"],
-        ] {
+        for prefix in ["nitpicker", "nitpicker ask topic", "nitpicker pr"] {
             for value in ["0", "-1", "bad"] {
-                let mut argv = prefix.clone();
-                argv.extend(["--max-turns", value]);
-                assert!(Args::try_parse_from(argv).is_err());
+                let argv = format!("{prefix} --max-turns {value}");
+                assert!(try_parse(&argv).is_err(), "{argv}");
             }
         }
     }
 
     #[test]
     fn base_flag_applies_to_default_review_only() {
-        let args = parse(&["nitpicker", "--base", "HEAD~1", "--prompt", "check"]);
+        let args = parse("nitpicker --base HEAD~1 --prompt check");
         assert_eq!(args.base.as_deref(), Some("HEAD~1"));
         assert!(ignored_root_flags(&args).is_empty());
 
-        assert!(Args::try_parse_from(["nitpicker", "--base", "main", "--analyze"]).is_err());
-        assert_eq!(
-            ignored_root_flags(&parse(&["nitpicker", "--base", "main", "ask", "x"])),
-            ["--base"]
-        );
-        assert_eq!(
-            ignored_root_flags(&parse(&["nitpicker", "--base", "main", "pr"])),
-            ["--base"]
-        );
+        assert!(try_parse("nitpicker --base main --analyze").is_err());
+        for argv in ["nitpicker --base main ask x", "nitpicker --base main pr"] {
+            assert_eq!(ignored_root_flags(&parse(argv)), ["--base"], "{argv}");
+        }
     }
 }

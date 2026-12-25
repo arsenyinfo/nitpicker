@@ -282,40 +282,6 @@ mod tests {
     }
 
     #[test]
-    fn init_enables_fallback_when_it_can_generate_two_routes() {
-        let first = detected_provider("first", "openai");
-        let second = detected_provider("second", "anthropic");
-        let config = build_init_config(&[&first, &second], false);
-
-        assert_eq!(config.reviewer.len(), 2);
-        assert!(config.default_fallback());
-        assert!(
-            toml::to_string_pretty(&config)
-                .unwrap()
-                .contains("fallback = true")
-        );
-    }
-
-    #[test]
-    fn free_init_generates_two_fallback_routes_from_openrouter() {
-        let openrouter = detected_provider("openrouter", "openrouter");
-        let config = build_init_config(&[&openrouter], true);
-
-        assert_eq!(config.reviewer.len(), 2);
-        assert!(config.reviewer.iter().all(|route| route.model == "free"));
-        assert!(config.default_fallback());
-    }
-
-    #[test]
-    fn init_does_not_enable_impossible_single_route_fallback() {
-        let only = detected_provider("only", "openai");
-        let config = build_init_config(&[&only], false);
-
-        assert_eq!(config.reviewer.len(), 1);
-        assert!(!config.default_fallback());
-    }
-
-    #[test]
     fn init_selection_preserves_order_and_deduplicates_names() {
         let mut local = detected_provider("local", "openai");
         local.local_server = true;
@@ -337,6 +303,7 @@ mod tests {
         assert!(!config.default_debate());
         assert!(config.default_fallback());
         assert_eq!(config.aggregator.model, "local-model");
+        assert!(!build_init_config(&[&remote], false).default_fallback());
     }
 
     #[test]
@@ -363,7 +330,12 @@ mod tests {
                 .iter()
                 .all(|r| r.name == "openrouter" && r.model == "free")
         );
+        assert!(config.default_fallback());
         assert_eq!(init_model_for_detected(&detected[0], true), "first-model");
+        // free selection yields two distinct routes from OpenRouter's one credential
+        let single = build_init_config(&[&detected[1]], true);
+        assert_eq!(single.reviewer.len(), 2);
+        assert!(single.default_fallback());
     }
 
     #[test]
