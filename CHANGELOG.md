@@ -8,6 +8,10 @@ Notable user-visible changes are recorded here. The format follows
 
 ### Fixed
 
+- `nitpicker pr` compares against the PR's own base commit instead of the repository's default
+  branch, so stacked and release-branch PRs are no longer reviewed together with their parent's
+  commits. The commit is fetched from the PR's repository when it is not local; if that fails, the
+  command stops instead of reviewing another diff.
 - A finished report is no longer discarded when saving `aggregation.json` or the `--verbose`
   debate transcript fails; the failure is logged as a warning.
 - `nitpicker-agent`: retry backoff is actually jittered on macOS. Its clock has microsecond

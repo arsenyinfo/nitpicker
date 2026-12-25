@@ -365,7 +365,11 @@ async fn dispatch(args: Args) -> Result<Exit> {
         };
         build_analysis_prompt(path_opt, args.prompt.as_deref())
     } else {
-        let base = detect_diff_context(&repo, args.base.as_deref())?;
+        let diff_base = match args.base.as_deref() {
+            Some(rev) => DiffBase::Explicit(rev),
+            None => DiffBase::Detect,
+        };
+        let base = detect_diff_context(&repo, diff_base)?;
         match args.prompt {
             Some(p) => format!("{base}\n\nAdditional instructions: {p}"),
             None => base,
@@ -479,6 +483,17 @@ fn build_analysis_prompt(path: Option<&Path>, custom_prompt: Option<&str>) -> St
     }
 }
 
+/// What the reviewed change is compared against.
+#[derive(Clone, Copy)]
+pub(crate) enum DiffBase<'a> {
+    /// Origin's default branch, else `main`/`master`.
+    Detect,
+    /// A user-supplied `--base` revision.
+    Explicit(&'a str),
+    /// The base commit GitHub reports for a PR; `branch` only labels it.
+    PullRequest { branch: &'a str, commit: &'a str },
+}
+
 pub(crate) struct BaseBranch {
     pub(crate) name: String,
     pub(crate) revision: String,
@@ -487,17 +502,21 @@ pub(crate) struct BaseBranch {
 const MAX_SNAPSHOT_FILES: usize = 500;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
 
-pub fn detect_diff_context(repo: &Path, explicit_base: Option<&str>) -> Result<String> {
+pub(crate) fn detect_diff_context(repo: &Path, diff_base: DiffBase<'_>) -> Result<String> {
     let branch = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = branch.trim();
 
-    if branch == "HEAD" && explicit_base.is_none() {
+    if branch == "HEAD" && matches!(diff_base, DiffBase::Detect) {
         eyre::bail!("detached HEAD state: checkout a branch before running nitpicker");
     }
 
-    let base = match explicit_base {
-        Some(base_ref) => Some(resolve_explicit_base(repo, base_ref)?),
-        None => detect_base_branch(repo),
+    let base = match diff_base {
+        DiffBase::Detect => detect_base_branch(repo),
+        DiffBase::Explicit(base_ref) => Some(resolve_explicit_base(repo, base_ref)?),
+        DiffBase::PullRequest { branch, commit } => Some(BaseBranch {
+            name: branch.to_string(),
+            revision: commit.to_string(),
+        }),
     };
     let head_sha = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_string();
     let working_tree = run_git(repo, &["status", "--short"])?;
@@ -510,6 +529,14 @@ pub fn detect_diff_context(repo: &Path, explicit_base: Option<&str>) -> Result<S
             let merge_base = run_git_optional(repo, &["merge-base", &base_sha, &head_sha])?
                 .map(|sha| sha.trim().to_string())
                 .filter(|sha| !sha.is_empty());
+            // A direct tree comparison would attribute the base's own changes to the PR.
+            if merge_base.is_none() && matches!(diff_base, DiffBase::PullRequest { .. }) {
+                eyre::bail!(
+                    "no common history between the PR and its base `{}` ({base_sha}); \
+                     if this checkout is shallow, run `git fetch --unshallow`",
+                    base.name
+                );
+            }
             let comparison_base = merge_base.as_deref().unwrap_or(&base_sha);
             let committed = run_git(
                 repo,
@@ -566,11 +593,14 @@ fan out; treat its revisions and file maps as immutable orientation for this run
     match base_snapshot.as_ref() {
         Some((base, base_sha, merge_base, _)) => {
             let comparison_base = merge_base.as_deref().unwrap_or(base_sha);
+            let base_label = match diff_base {
+                DiffBase::PullRequest { branch, .. } => branch,
+                DiffBase::Detect | DiffBase::Explicit(_) => &base.revision,
+            };
             snapshot.push_str(&format!(
-                "- Base: `{}` @ `{base_sha}`\n\
+                "- Base: `{base_label}` @ `{base_sha}`\n\
                  - Merge base: {}\n\
                  - Committed comparison: `git diff {comparison_base} {head_sha} --`\n",
-                base.revision,
                 merge_base
                     .as_deref()
                     .map(|sha| format!("`{sha}`"))
@@ -950,7 +980,7 @@ mod tests {
         std::fs::write(repo.join("committed.txt"), "working tree\n").unwrap();
         std::fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
 
-        let context = detect_diff_context(repo, None).unwrap();
+        let context = detect_diff_context(repo, DiffBase::Detect).unwrap();
         for expected in [
             "## Frozen review snapshot".to_string(),
             "- Branch: `feature`".to_string(),
@@ -983,7 +1013,7 @@ mod tests {
         commit(repo, "feature");
 
         assert!(run_git(repo, &["merge-base", "main", "HEAD"]).is_err());
-        let context = detect_diff_context(repo, None).unwrap();
+        let context = detect_diff_context(repo, DiffBase::Detect).unwrap();
         assert!(context.len() <= MAX_SNAPSHOT_BYTES);
     }
 
@@ -1041,20 +1071,20 @@ mod tests {
         let feat_b_sha = commit_file("b.txt", "b\n", "feat-b");
 
         // Stacked branch: --base feat-a includes only feat-b's commit, not feat-a's.
-        let stacked = detect_diff_context(repo, Some("feat-a")).unwrap();
+        let stacked = detect_diff_context(repo, DiffBase::Explicit("feat-a")).unwrap();
         assert!(stacked.contains(&format!("- Base: `feat-a` @ `{feat_a_sha}`")));
         assert!(stacked.contains(&format!("git diff {feat_a_sha} {feat_b_sha} --")));
         assert!(stacked.contains("b.txt"), "expected b.txt:\n{stacked}");
         assert!(!stacked.contains("a.txt"), "unexpected a.txt:\n{stacked}");
 
         // Commit-message selector (:/pattern) resolves without absorbing ^{commit}.
-        let by_msg = detect_diff_context(repo, Some(":/feat-a")).unwrap();
+        let by_msg = detect_diff_context(repo, DiffBase::Explicit(":/feat-a")).unwrap();
         assert!(by_msg.contains(&format!("- Base: `:/feat-a` @ `{feat_a_sha}`")));
         assert!(by_msg.contains("b.txt"), "expected b.txt:\n{by_msg}");
         assert!(!by_msg.contains("a.txt"), "unexpected a.txt:\n{by_msg}");
 
         // --base HEAD with clean working tree has no changes to review.
-        let clean_err = detect_diff_context(repo, Some("HEAD")).unwrap_err();
+        let clean_err = detect_diff_context(repo, DiffBase::Explicit("HEAD")).unwrap_err();
         assert!(
             clean_err.to_string().contains("no changes to review"),
             "unexpected error: {clean_err}"
@@ -1062,21 +1092,21 @@ mod tests {
 
         // --base HEAD with dirty working tree reviews only uncommitted changes.
         std::fs::write(repo.join("dirty.txt"), "wip\n").unwrap();
-        let uncommitted_only = detect_diff_context(repo, Some("HEAD")).unwrap();
+        let uncommitted_only = detect_diff_context(repo, DiffBase::Explicit("HEAD")).unwrap();
         assert!(uncommitted_only.contains("?? dirty.txt"));
         assert!(!uncommitted_only.contains("b.txt"));
         assert!(!uncommitted_only.contains("a.txt"));
         std::fs::remove_file(repo.join("dirty.txt")).unwrap();
 
         // Invalid or flag-like --base refs are rejected.
-        assert!(detect_diff_context(repo, Some("no-such-ref")).is_err());
-        assert!(detect_diff_context(repo, Some("--all")).is_err());
-        assert!(detect_diff_context(repo, Some("   ")).is_err());
+        assert!(detect_diff_context(repo, DiffBase::Explicit("no-such-ref")).is_err());
+        assert!(detect_diff_context(repo, DiffBase::Explicit("--all")).is_err());
+        assert!(detect_diff_context(repo, DiffBase::Explicit("   ")).is_err());
 
         // Detached HEAD works with an explicit --base, still rejected without one.
         run_git(repo, &["checkout", "--detach", "HEAD"]).unwrap();
-        assert!(detect_diff_context(repo, None).is_err());
-        let detached = detect_diff_context(repo, Some("HEAD~1")).unwrap();
+        assert!(detect_diff_context(repo, DiffBase::Detect).is_err());
+        let detached = detect_diff_context(repo, DiffBase::Explicit("HEAD~1")).unwrap();
         assert!(detached.contains("- Branch: (detached HEAD)"));
         assert!(detached.contains("b.txt"));
         assert!(!detached.contains("a.txt"));
