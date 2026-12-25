@@ -172,6 +172,15 @@ pub struct SessionWriter {
 }
 
 impl SessionWriter {
+    #[cfg(test)]
+    pub(crate) fn at(root: &Path, relative_path: &str) -> Self {
+        Self {
+            root: Arc::new(root.to_path_buf()),
+            relative_path: PathBuf::from(relative_path),
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
     pub async fn append_tool_call(&self, record: &ToolCallRecord) -> Result<()> {
         let path = self.root.join(&self.relative_path);
         if let Some(parent) = path.parent() {
@@ -230,11 +239,7 @@ mod tests {
     #[tokio::test]
     async fn appended_record_is_durable_and_parseable_on_return() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = SessionWriter {
-            root: Arc::new(dir.path().to_path_buf()),
-            relative_path: PathBuf::from("agent.jsonl"),
-            write_lock: Arc::new(Mutex::new(())),
-        };
+        let writer = SessionWriter::at(dir.path(), "agent.jsonl");
         let record = ToolCallRecord {
             ts_unix_ms: 1,
             agent: "reviewer-1-x".to_string(),
@@ -257,6 +262,29 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].agent, "reviewer-1-x");
+    }
+
+    #[tokio::test]
+    async fn session_attribution_round_trips_as_a_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = SessionLogger {
+            root: Arc::new(dir.path().to_path_buf()),
+            id: Arc::from("session-test"),
+            write_lock: Arc::new(Mutex::new(())),
+        };
+        let attribution = SessionAttribution {
+            binary_version: "0.9.3".to_string(),
+            binary_revision: Some("abc123-dirty".to_string()),
+            protocol_prompt_sha256: "f".repeat(64),
+        };
+
+        logger.write_attribution(&attribution).await.unwrap();
+
+        let body = std::fs::read_to_string(dir.path().join("attribution.json")).unwrap();
+        let restored: SessionAttribution = serde_json::from_str(&body).unwrap();
+        assert_eq!(restored.binary_version, "0.9.3");
+        assert_eq!(restored.binary_revision.as_deref(), Some("abc123-dirty"));
+        assert_eq!(restored.protocol_prompt_sha256, "f".repeat(64));
     }
 
     /// Staged verdicts are a required part of the session evidence contract. Records predating
@@ -297,28 +325,5 @@ mod tests {
         assert!(!round_tripped.jobs.unwrap()[0].ok);
         let outdated = r#"{"kind":"aggregation","model":"m","text":"t"}"#;
         assert!(serde_json::from_str::<AggregationRecord>(outdated).is_err());
-    }
-
-    #[tokio::test]
-    async fn session_attribution_round_trips_as_a_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        let logger = SessionLogger {
-            root: Arc::new(dir.path().to_path_buf()),
-            id: Arc::from("session-test"),
-            write_lock: Arc::new(Mutex::new(())),
-        };
-        let attribution = SessionAttribution {
-            binary_version: "0.9.3".to_string(),
-            binary_revision: Some("abc123-dirty".to_string()),
-            protocol_prompt_sha256: "f".repeat(64),
-        };
-
-        logger.write_attribution(&attribution).await.unwrap();
-
-        let body = std::fs::read_to_string(dir.path().join("attribution.json")).unwrap();
-        let restored: SessionAttribution = serde_json::from_str(&body).unwrap();
-        assert_eq!(restored.binary_version, "0.9.3");
-        assert_eq!(restored.binary_revision.as_deref(), Some("abc123-dirty"));
-        assert_eq!(restored.protocol_prompt_sha256, "f".repeat(64));
     }
 }

@@ -28,6 +28,8 @@ pub mod llm;
 pub mod openrouter;
 pub mod prompts;
 pub mod provider;
+#[cfg(test)]
+mod scripted;
 pub mod session;
 pub mod telemetry;
 pub mod tools;

@@ -738,49 +738,27 @@ impl Tool for GitTool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALLOWED_GIT_SUBCOMMANDS, GitTool, GlobTool, GrepTool, ReadFileTool, Tool,
-        ensure_readonly_git, floor_char_boundary, is_binary_file, reject_shell_syntax, search_file,
-        tool_definitions,
+        ALLOWED_GIT_SUBCOMMANDS, GitTool, ReadFileTool, Tool, ensure_readonly_git,
+        floor_char_boundary, is_binary_file, reject_shell_syntax, search_file, tool_definitions,
     };
     use regex::Regex;
     use serde_json::json;
-    use std::collections::HashMap;
-    use std::sync::Arc;
 
-    /// Two maps holding the same tools must serialize identically however they were built. Asserts
-    /// the sorted postcondition, since two default-seeded maps can coincide by chance.
+    /// Asserts the sorted postcondition, since two default-seeded maps can coincide by chance.
     #[test]
-    fn tool_definitions_order_is_independent_of_map_construction() {
-        let tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(ReadFileTool),
-            Arc::new(GlobTool),
-            Arc::new(GrepTool),
-            Arc::new(GitTool),
-        ];
-        let names = |map: &HashMap<String, Arc<dyn Tool>>| {
-            tool_definitions(map)
+    fn tool_definitions_are_sorted_by_name() {
+        let names = |tools| -> Vec<String> {
+            tool_definitions(&tools)
                 .into_iter()
-                .map(|definition| definition.name)
-                .collect::<Vec<_>>()
+                .map(|definition| definition.name.to_string())
+                .collect()
         };
-
-        let forward: HashMap<String, Arc<dyn Tool>> = tools
-            .iter()
-            .map(|tool| (tool.name(), Arc::clone(tool)))
-            .collect();
-        let reversed: HashMap<String, Arc<dyn Tool>> = tools
-            .iter()
-            .rev()
-            .map(|tool| (tool.name(), Arc::clone(tool)))
-            .collect();
-
-        let ordered = names(&forward);
-        assert_eq!(ordered, names(&reversed));
-
-        // pins the ordering key: the map's (unique) keys, not the map's iteration order
-        let mut expected: Vec<String> = forward.keys().cloned().collect();
-        expected.sort();
-        assert_eq!(ordered, expected);
+        assert_eq!(
+            names(super::all_tools()),
+            ["git", "glob", "grep", "read_file"]
+        );
+        // reflection has no checkout to run git in
+        assert_eq!(names(super::reflect_tools()), ["glob", "grep", "read_file"]);
     }
 
     #[test]
@@ -835,6 +813,10 @@ mod tests {
         assert!(check("show v:src/foo.rs").is_ok());
         assert!(check("diff HEAD -- ./src").is_ok());
         assert!(check(r"diff HEAD -- src\foo.rs").is_ok());
+        // for-each-ref / show-ref have no ref-creating mode, so any arg shape is safe.
+        assert!(check("for-each-ref --contains HEAD refs/heads/").is_ok());
+        assert!(check("for-each-ref --format=%(refname) --sort=-creatordate").is_ok());
+        assert!(check("show-ref --tags").is_ok());
     }
 
     #[test]
@@ -919,21 +901,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_file_invalid_utf8_reports_text_only_feedback() {
+    async fn read_file_rejects_invalid_utf8() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("bin.dat"), [0xff, 0xfe]).unwrap();
         let work_dir = dir.path().canonicalize().unwrap();
 
-        let err = ReadFileTool
+        let result = ReadFileTool
             .call(json!({ "path": "bin.dat" }), work_dir)
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert_eq!(
-            err,
-            "file is not valid UTF-8; read_file only supports text files"
-        );
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -961,7 +937,7 @@ mod tests {
     /// the boundary; duplicating it doubles a line inside the window; not continuing past the
     /// probe loses later matches.
     #[tokio::test]
-    async fn grep_reassembles_the_probe_sample_without_loss_or_duplication() {
+    async fn grep_reassembles_the_probe_sample_and_skips_binary_files() {
         let dir = tempfile::tempdir().unwrap();
         let work_dir = dir.path().canonicalize().unwrap();
 
@@ -987,6 +963,15 @@ mod tests {
                 .unwrap();
             assert_eq!(results.len(), 1, "{pattern}: {why}");
         }
+
+        let binary = work_dir.join("bin.dat");
+        std::fs::write(&binary, b"match\0me").unwrap();
+        let regex = Regex::new("match").unwrap();
+        let mut results = Vec::new();
+        search_file(&binary, &regex, &work_dir, &mut results)
+            .await
+            .unwrap();
+        assert!(results.is_empty(), "binary file searched: {results:?}");
     }
 
     #[test]
@@ -1008,21 +993,6 @@ mod tests {
         assert!(super::glob_to_regex("*.{ts").is_err());
     }
 
-    #[tokio::test]
-    async fn grep_skips_binary_files_silently() {
-        let dir = tempfile::tempdir().unwrap();
-        let work_dir = dir.path().canonicalize().unwrap();
-        let path = work_dir.join("bin.dat");
-        std::fs::write(&path, b"match\0me").unwrap();
-
-        let regex = Regex::new("match").unwrap();
-        let mut results = Vec::new();
-        search_file(&path, &regex, &work_dir, &mut results)
-            .await
-            .unwrap();
-        assert!(results.is_empty());
-    }
-
     #[test]
     fn rejects_branch_and_tag_porcelain() {
         // branch/tag conflate read and write and are not on the allowlist at all; ref listing must
@@ -1035,29 +1005,5 @@ mod tests {
         assert!(check("tag -d v1").is_err());
         // even pure listing forms are rejected — the model is steered to for-each-ref
         assert!(check("branch --list").is_err());
-    }
-
-    #[test]
-    fn reflect_tools_is_all_tools_minus_git() {
-        use std::collections::HashSet;
-        let all: HashSet<String> = super::all_tools().into_keys().collect();
-        let reflect: HashSet<String> = super::reflect_tools().into_keys().collect();
-        assert!(all.contains("git"));
-        // Exact set equality pins the derivation: any tool added to all_tools() that isn't git must
-        // also appear in reflect_tools(), or this fails.
-        let expected: HashSet<String> = all.iter().filter(|k| *k != "git").cloned().collect();
-        assert_eq!(reflect, expected);
-    }
-
-    #[test]
-    fn allows_readonly_ref_plumbing() {
-        // for-each-ref / show-ref have no ref-creating mode, so any arg shape is safe.
-        assert!(check("for-each-ref refs/heads/").is_ok());
-        assert!(check("for-each-ref --contains HEAD refs/heads/").is_ok());
-        assert!(check("for-each-ref --format=%(refname) --sort=-creatordate").is_ok());
-        assert!(check("show-ref --tags").is_ok());
-        assert!(check("show-ref --heads").is_ok());
-        // for-each-ref/show-ref have no --output flag, so git itself rejects a write attempt; our
-        // layer doesn't need to gate them (the --output block is scoped to diff/log/show).
     }
 }

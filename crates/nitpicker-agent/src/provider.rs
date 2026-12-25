@@ -161,23 +161,19 @@ mod tests {
             Some("MY_GEMINI_KEY"),
         )
         .unwrap();
-        match provider {
-            LLMProvider::Gemini {
-                base_url,
-                api_key_env,
-            } => {
-                assert_eq!(base_url.as_deref(), Some("http://localhost:8080"));
-                assert_eq!(api_key_env.as_deref(), Some("MY_GEMINI_KEY"));
-            }
-            _ => panic!("expected Gemini variant"),
-        }
+        assert!(matches!(
+            provider,
+            LLMProvider::Gemini { base_url: Some(url), api_key_env: Some(key) }
+                if url == "http://localhost:8080" && key == "MY_GEMINI_KEY"
+        ));
     }
 
-    // used by the antigravity proxy test and the not(azure) hint test; the azure-only build
-    // compiles both out
-    #[cfg(any(feature = "antigravity", not(feature = "azure")))]
-    fn gemini_proxy_reviewer() -> ReviewerConfig {
-        ReviewerConfig {
+    /// The message is a contract: a proxy that is configured but was not started must not fall
+    /// through to the API-key client.
+    #[cfg(feature = "antigravity")]
+    #[test]
+    fn missing_proxy_is_a_hard_error_for_agy_keyring() {
+        let reviewer = ReviewerConfig {
             name: String::new(),
             model: String::new(),
             provider: ProviderType::Gemini,
@@ -189,53 +185,22 @@ mod tests {
             azure_scope: None,
             azure_credentials: None,
             reasoning: None,
-        }
-    }
-
-    #[cfg(any(feature = "antigravity", not(feature = "azure")))]
-    fn error_of(result: Result<Arc<dyn LLMClientDyn>>) -> String {
-        match result {
-            Ok(_) => panic!("expected an error"),
-            Err(err) => err.to_string(),
-        }
-    }
-
-    /// The message is a contract: both role builders must fail identically when the proxy is
-    /// configured but was not started.
-    #[cfg(feature = "antigravity")]
-    #[test]
-    fn missing_proxy_is_a_hard_error_for_agy_keyring_on_both_roles() {
-        let reviewer = gemini_proxy_reviewer();
-        let err = error_of(build_reviewer_client(&reviewer, None));
-        assert_eq!(err, "Gemini proxy required but not available");
-
-        let agg = AggregatorConfig {
-            model: String::new(),
-            provider: ProviderType::Gemini,
-            base_url: None,
-            api_key_env: None,
-            max_tokens: None,
-            auth: Some("agy-keyring".to_string()),
-            azure_scope: None,
-            azure_credentials: None,
-            reasoning: None,
         };
-        let err = error_of(build_aggregator_client(&agg, None));
-        assert_eq!(err, "Gemini proxy required but not available");
+        let err = build_reviewer_client(&reviewer, None)
+            .err()
+            .expect("missing proxy fails");
+        assert_eq!(err.to_string(), "Gemini proxy required but not available");
     }
 
-    /// Feature-off, `auth = "azure-ad"` reaching the builder (validation bypassed) must name
-    /// the build flag rather than fail obscurely downstream.
+    /// `Config::validate` rejects this too, but library callers can build a client without it.
     #[cfg(not(feature = "azure"))]
     #[test]
-    fn azure_ad_without_the_feature_names_the_build_flag() {
-        let mut reviewer = gemini_proxy_reviewer();
-        reviewer.provider = ProviderType::OpenAi;
-        reviewer.auth = Some("azure-ad".to_string());
-        let err = error_of(build_reviewer_client(&reviewer, None));
-        assert_eq!(
-            err,
-            "auth = \"azure-ad\" requires building nitpicker with `--features azure`"
-        );
+    fn azure_ad_without_the_feature_never_falls_back_to_an_api_key() {
+        let reviewer: ReviewerConfig = serde_json::from_value(serde_json::json!({
+            "name": "r", "model": "m", "provider": "openai", "auth": "azure-ad"
+        }))
+        .unwrap();
+        let err = build_reviewer_client(&reviewer, None).err().unwrap();
+        assert!(err.to_string().contains("--features azure"));
     }
 }

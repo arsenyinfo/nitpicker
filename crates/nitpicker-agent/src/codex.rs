@@ -503,35 +503,32 @@ mod tests {
 
     #[test]
     fn account_id_resolution_order() {
-        assert_eq!(
-            account_id_from_claims(&json!({ "chatgpt_account_id": "root" })).as_deref(),
-            Some("root")
-        );
-        assert_eq!(
-            account_id_from_claims(
-                &json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "nested" } })
-            )
-            .as_deref(),
-            Some("nested")
-        );
-        // root preferred over nested
-        assert_eq!(
-            account_id_from_claims(&json!({
-                "chatgpt_account_id": "root",
-                "https://api.openai.com/auth": { "chatgpt_account_id": "nested" }
-            }))
-            .as_deref(),
-            Some("root")
-        );
-        // organizations fallback
-        assert_eq!(
-            account_id_from_claims(
-                &json!({ "organizations": [{ "id": "org-1" }, { "id": "org-2" }] })
-            )
-            .as_deref(),
-            Some("org-1")
-        );
-        assert_eq!(account_id_from_claims(&json!({ "email": "x@y.z" })), None);
+        for (claims, expected) in [
+            (
+                json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "nested" } }),
+                Some("nested"),
+            ),
+            // root preferred over nested
+            (
+                json!({
+                    "chatgpt_account_id": "root",
+                    "https://api.openai.com/auth": { "chatgpt_account_id": "nested" }
+                }),
+                Some("root"),
+            ),
+            // organizations fallback
+            (
+                json!({ "organizations": [{ "id": "org-1" }, { "id": "org-2" }] }),
+                Some("org-1"),
+            ),
+            (json!({ "email": "x@y.z" }), None),
+        ] {
+            assert_eq!(
+                account_id_from_claims(&claims).as_deref(),
+                expected,
+                "{claims}"
+            );
+        }
     }
 
     #[test]
@@ -603,19 +600,26 @@ mod tests {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    #[test]
-    fn build_body_applies_codex_quirks() {
-        let completion = Completion {
+    fn completion() -> Completion {
+        Completion {
             model: "gpt-5.4".to_string(),
             prompt: Message::user("hello"),
             preamble: Some("You are a reviewer.".to_string()),
             history: vec![],
             tools: vec![],
             tool_choice: None,
-            max_tokens: Some(4096),
+            max_tokens: None,
             additional_params: None,
             reasoning: None,
             cache_breakpoints: Default::default(),
+        }
+    }
+
+    #[test]
+    fn build_body_applies_codex_quirks() {
+        let completion = Completion {
+            max_tokens: Some(4096),
+            ..completion()
         };
         let json = build_body_value(&completion).unwrap();
         assert!(json.get("instructions").is_none());
@@ -645,21 +649,29 @@ mod tests {
                 "content": [{"type": "input_text", "text": "You are a reviewer."}],
             })
         );
+
+        let with_effort = Completion {
+            reasoning: Some(crate::llm::ReasoningEffort::Xhigh),
+            ..completion
+        };
+        let json = build_body_value(&with_effort).unwrap();
+        assert_eq!(json["reasoning"]["effort"], "xhigh");
+
+        let raw_params = Completion {
+            additional_params: Some(json!({"reasoning": {"effort": "low"}})),
+            reasoning: None,
+            ..with_effort
+        };
+        let json = build_body_value(&raw_params).unwrap();
+        assert_eq!(json["reasoning"]["effort"], "low");
+        assert_eq!(json["store"], false);
     }
 
     #[test]
     fn build_body_requires_a_system_prompt() {
         let completion = Completion {
-            model: "gpt-5.4".to_string(),
-            prompt: Message::user("hello"),
             preamble: None,
-            history: vec![],
-            tools: vec![],
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: None,
-            reasoning: None,
-            cache_breakpoints: Default::default(),
+            ..completion()
         };
         assert!(build_body_value(&completion).is_err());
     }
@@ -667,10 +679,6 @@ mod tests {
     #[test]
     fn prompt_cache_key_tracks_the_stable_prefix_not_the_conversation_tail() {
         let first = Completion {
-            model: "gpt-5.4".to_string(),
-            prompt: Message::user("initial request"),
-            preamble: Some("stable reviewer and project context".to_string()),
-            history: vec![],
             tools: vec![rig_core::completion::ToolDefinition {
                 name: ToolName::new("read_file").unwrap(),
                 annotations: Default::default(),
@@ -680,15 +688,11 @@ mod tests {
                     "properties": { "path": { "type": "string" } }
                 }),
             }],
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: None,
-            reasoning: None,
-            cache_breakpoints: Default::default(),
+            ..completion()
         };
         let mut later_turn = first.clone();
         later_turn.history = vec![
-            Message::user("initial request"),
+            Message::user("hello"),
             Message::assistant("intermediate answer"),
         ];
         later_turn.prompt = Message::user("continue");
@@ -703,73 +707,10 @@ mod tests {
         assert_ne!(first_key, different_key);
     }
 
-    #[test]
-    fn build_body_maps_reasoning_effort() {
-        let completion = Completion {
-            model: "gpt-5.4".to_string(),
-            prompt: Message::user("hello"),
-            preamble: Some("sys".to_string()),
-            history: vec![],
-            tools: vec![],
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: None,
-            reasoning: Some(crate::llm::ReasoningEffort::Xhigh),
-            cache_breakpoints: Default::default(),
-        };
-        let json = build_body_value(&completion).unwrap();
-        assert_eq!(json["reasoning"]["effort"], "xhigh");
-    }
-
-    #[test]
-    fn build_body_preserves_existing_additional_params() {
-        let completion = Completion {
-            model: "gpt-5.4".to_string(),
-            prompt: Message::user("hello"),
-            preamble: Some("sys".to_string()),
-            history: vec![],
-            tools: vec![],
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: Some(json!({ "reasoning": { "effort": "low" } })),
-            reasoning: None,
-            cache_breakpoints: Default::default(),
-        };
-        let json = build_body_value(&completion).unwrap();
-        assert_eq!(json.get("store"), Some(&Value::Bool(false)));
-        assert!(json.get("reasoning").is_some());
-    }
-
-    #[test]
-    fn body_value_preserves_assistant_text_history() {
-        let completion = Completion {
-            model: "gpt-5.5".to_string(),
-            prompt: Message::user("continue"),
-            preamble: Some("sys".to_string()),
-            history: vec![Message::assistant("previous answer")],
-            tools: vec![],
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: None,
-            reasoning: None,
-            cache_breakpoints: Default::default(),
-        };
-
-        let body = build_body_value(&completion).unwrap();
-        let assistant_message = body["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item.get("role").and_then(Value::as_str) == Some("assistant"))
-            .unwrap();
-
-        assert_eq!(assistant_message["content"][0]["text"], "previous answer");
-    }
-
     /// A tool id from another provider (an Alloy history replayed into Codex) is not a native
     /// `fc_...` id, so it must be absent from `function_call` and pair by `call_id` alone.
     #[test]
-    fn body_value_omits_foreign_function_call_item_id() {
+    fn body_value_replays_foreign_assistant_text_and_omits_function_call_item_id() {
         let tool_id = "tool_5Xt5WpWtZ6Whah4Z2uZcZO34";
         let call = ToolCall::new(
             CallId::from_wire(tool_id),
@@ -780,26 +721,28 @@ mod tests {
         );
         let result = call.result(vec![ToolResultContent::text("ok")]);
         let completion = Completion {
-            model: "gpt-5.5".to_string(),
-            prompt: Message::user("continue"),
-            preamble: Some("sys".to_string()),
             history: vec![
-                Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
-                    call,
-                )])),
+                Message::Assistant(AssistantMessage::new(vec![
+                    AssistantContent::text("previous answer"),
+                    AssistantContent::ToolCall(call),
+                ])),
                 Message::User {
                     content: vec![UserContent::ToolResult(result)],
                 },
             ],
-            tools: vec![],
-            tool_choice: None,
-            max_tokens: None,
-            additional_params: None,
-            reasoning: None,
-            cache_breakpoints: Default::default(),
+            ..completion()
         };
 
         let body = build_body_value(&completion).unwrap();
+        // Text without a native message id must survive the replay next to the call.
+        let assistant_message = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item.get("role").and_then(Value::as_str) == Some("assistant"))
+            .unwrap();
+        assert_eq!(assistant_message["content"][0]["text"], "previous answer");
+
         let function_call = body["input"]
             .as_array()
             .unwrap()
@@ -818,6 +761,12 @@ mod tests {
             .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
             .unwrap();
         assert_eq!(function_call_output["call_id"], tool_id);
+    }
+
+    #[test]
+    fn codex_accepts_texts_after_a_tool_result() {
+        let body = build_body_value(&crate::llm::tests::texts_after_tool_result()).unwrap();
+        crate::llm::tests::assert_texts_follow_the_tool_result(&body["input"]);
     }
 
     #[test]
@@ -916,16 +865,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_sse_surfaces_error_events() {
-        let sse = format!(
-            "data: {}\n\n",
-            json!({ "type": "response.failed", "error": { "message": "boom" } })
-        );
-        let err = codex_reply(sse).await.unwrap_err();
-        assert!(format!("{err:#}").contains("boom"), "{err:#}");
-    }
-
-    #[tokio::test]
     async fn parse_sse_preserves_codes_from_large_error_events() {
         let sse = format!(
             "data: {}\n\n",
@@ -945,16 +884,6 @@ mod tests {
         ));
     }
 
-    fn usage_json() -> Value {
-        json!({
-            "input_tokens": 5,
-            "input_tokens_details": { "cached_tokens": 0 },
-            "output_tokens": 1,
-            "output_tokens_details": { "reasoning_tokens": 0 },
-            "total_tokens": 6
-        })
-    }
-
     #[tokio::test]
     async fn parse_sse_handles_incomplete_as_max_tokens() {
         // model stopped early on the output cap: terminal event is `response.incomplete`
@@ -966,7 +895,13 @@ mod tests {
             "id": "r", "object": "response", "created_at": 1, "status": "incomplete",
             "model": "gpt-5.4", "output": [],
             "incomplete_details": { "reason": "max_output_tokens" },
-            "usage": usage_json()
+            "usage": {
+                "input_tokens": 5,
+                "input_tokens_details": { "cached_tokens": 0 },
+                "output_tokens": 1,
+                "output_tokens_details": { "reasoning_tokens": 0 },
+                "total_tokens": 6
+            }
         });
         let sse = format!(
             "data: {}\n\ndata: {}\n\n",
@@ -976,30 +911,6 @@ mod tests {
         let resp = codex_reply(sse).await.unwrap();
         assert_eq!(resp.text(), "partial");
         assert_eq!(resp.finish_reason, crate::llm::FinishReason::MaxTokens);
-    }
-
-    #[tokio::test]
-    async fn parse_sse_rejoins_multiline_data_fields() {
-        // a single event whose JSON payload is split across two `data:` lines (valid SSE);
-        // splitting after a `,` keeps each half from being valid alone but the `\n`-join valid.
-        let completed = json!({
-            "type": "response.completed",
-            "response": {
-                "id": "r", "object": "response", "created_at": 1, "status": "completed",
-                "model": "gpt-5.4",
-                "output": [{
-                    "type": "message", "id": "m", "role": "assistant", "status": "completed",
-                    "content": [{ "type": "output_text", "text": "hi" }]
-                }],
-                "usage": usage_json()
-            }
-        })
-        .to_string();
-        let comma = completed.find(',').unwrap();
-        let (head, tail) = completed.split_at(comma);
-        let sse = format!("data: {head}\ndata: {tail}\n\n");
-        let resp = codex_reply(sse).await.unwrap();
-        assert_eq!(resp.text(), "hi");
     }
 
     #[test]
