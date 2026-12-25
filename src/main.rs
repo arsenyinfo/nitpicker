@@ -227,53 +227,23 @@ async fn dispatch(args: Args) -> Result<Exit> {
             );
             let max_turns = config.max_turns(max_turns)?;
 
-            if use_alloy && no_debate {
-                eprintln!("warning: --alloy has no effect with --no-debate");
-            }
-
-            if !no_debate && config.default_debate() {
-                if config.reviewer.len() < 2 {
-                    eyre::bail!(
-                        "debate mode requires at least 2 reviewers, found {} — add another reviewer or set debate = false in [defaults]",
-                        config.reviewer.len()
-                    );
-                }
-                let outcome = debate::run_debate(
-                    &repo,
-                    &topic,
-                    &config,
-                    debate::DebateOptions {
-                        max_rounds: rounds,
-                        max_turns,
-                        verbose: args.common.verbose,
-                        task: prompts::RunTask::Ask,
-                        alloy: use_alloy,
-                        fallback: use_fallback,
-                        format: output::OutputFormat::Text,
-                    },
-                )
-                .await?;
-                output::print_markdown(&outcome.report);
-                if let Some(path) = &outcome.transcript_path {
-                    eprintln!("\nTranscript saved to: {}", path.display());
-                }
-                return Ok(Exit::from_degraded(outcome.degraded));
-            }
-
-            let outcome = review::run_review(
+            let outcome = run::execute(
                 &repo,
                 &topic,
                 &config,
-                review::ReviewOptions {
+                run::RunOptions {
+                    mode: run::RunMode::resolve(&config, no_debate, use_alloy, rounds)?,
                     max_turns,
                     verbose: args.common.verbose,
                     task: prompts::RunTask::Ask,
+                    alloy: use_alloy,
                     fallback: use_fallback,
                     format: output::OutputFormat::Text,
                 },
             )
             .await?;
             output::print_markdown(&outcome.report);
+            outcome.print_transcript_path();
             return Ok(Exit::from_degraded(outcome.degraded));
         }
         Some(Command::Pr(pr_args)) => {
@@ -383,60 +353,32 @@ async fn dispatch(args: Args) -> Result<Exit> {
     settings::finalize_routing_config(&mut config, use_fallback).await?;
     let config = config;
 
-    if use_alloy && args.no_debate {
-        eprintln!("warning: --alloy has no effect with --no-debate");
-    }
-
-    if !args.no_debate && config.default_debate() {
-        if config.reviewer.len() < 2 {
-            eyre::bail!(
-                "debate mode requires at least 2 reviewers, found {} — add another reviewer or set debate = false in [defaults]",
-                config.reviewer.len()
-            );
-        }
-        let outcome = debate::run_debate(
-            &repo,
-            &prompt,
-            &config,
-            debate::DebateOptions {
-                max_rounds: args.rounds.unwrap_or(cli::DEFAULT_ROUNDS),
-                max_turns,
-                verbose: args.common.verbose,
-                task: prompts::RunTask::Review {
-                    scope,
-                    presets: &presets,
-                },
-                alloy: use_alloy,
-                fallback: use_fallback,
-                format: output::OutputFormat::Text,
+    let outcome = run::execute(
+        &repo,
+        &prompt,
+        &config,
+        run::RunOptions {
+            mode: run::RunMode::resolve(
+                &config,
+                args.no_debate,
+                use_alloy,
+                args.rounds.unwrap_or(cli::DEFAULT_ROUNDS),
+            )?,
+            max_turns,
+            verbose: args.common.verbose,
+            task: prompts::RunTask::Review {
+                scope,
+                presets: &presets,
             },
-        )
-        .await?;
-        output::print_markdown(&outcome.report);
-        if let Some(path) = &outcome.transcript_path {
-            eprintln!("\nTranscript saved to: {}", path.display());
-        }
-        Ok(Exit::from_degraded(outcome.degraded))
-    } else {
-        let outcome = review::run_review(
-            &repo,
-            &prompt,
-            &config,
-            review::ReviewOptions {
-                max_turns,
-                verbose: args.common.verbose,
-                task: prompts::RunTask::Review {
-                    scope,
-                    presets: &presets,
-                },
-                fallback: use_fallback,
-                format: output::OutputFormat::Text,
-            },
-        )
-        .await?;
-        output::print_markdown(&outcome.report);
-        Ok(Exit::from_degraded(outcome.degraded))
-    }
+            alloy: use_alloy,
+            fallback: use_fallback,
+            format: output::OutputFormat::Text,
+        },
+    )
+    .await?;
+    output::print_markdown(&outcome.report);
+    outcome.print_transcript_path();
+    Ok(Exit::from_degraded(outcome.degraded))
 }
 
 /// Resolve the worktree containing `path` through Git itself. Linked worktrees and checked-out

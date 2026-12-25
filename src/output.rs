@@ -123,14 +123,6 @@ pub enum Status {
     Error,
 }
 
-/// debate (actor/critic) vs. parallel aggregation.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewMode {
-    Debate,
-    Parallel,
-}
-
 #[derive(Debug, Serialize)]
 pub struct PrInfo {
     pub url: Option<String>,
@@ -206,7 +198,7 @@ pub struct PrReviewOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<PrInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<ReviewMode>,
+    pub mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Models>,
     /// resolved ordered preset names; present iff `status: ok` (every error envelope
@@ -220,8 +212,8 @@ pub struct PrReviewOutput {
     pub degraded: Option<bool>,
     /// per-preset job/lane counts in resolution order. Entries with `succeeded > 0`
     /// identify the angles that produced evidence; the counts preserve partial coverage
-    /// such as 1 of N jobs. Envelope-only by design: execution counts are never fed to the
-    /// synthesis prompt. present iff `status: ok`. additive schema-v1 field.
+    /// such as 1 of N jobs. The synthesis prompt gets only the surviving roster and the gaps.
+    /// present iff `status: ok`. additive schema-v1 field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Vec<PresetCoverage>>,
     #[serde(skip_serializing_if = "Option::is_none")]

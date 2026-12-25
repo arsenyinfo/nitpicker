@@ -21,9 +21,9 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
-use crate::output::UsageReport;
 use crate::progress;
 use crate::prompts::RunTask;
+use crate::run::{RunMode, RunOutcome};
 
 const SUPPORTED_PROTOCOL: &str = "http/protobuf";
 
@@ -95,36 +95,15 @@ pub fn exported_span(meta: &tracing::Metadata<'_>) -> bool {
     meta.is_span() && meta.target().starts_with("nitpicker")
 }
 
-/// Which orchestration owns a run's root span.
-#[derive(Clone, Copy)]
-pub enum RunMode {
-    Parallel,
-    Debate,
-}
-
-impl RunMode {
-    /// Exported span name.
-    fn span_name(self) -> &'static str {
-        match self {
-            Self::Parallel => "review",
-            Self::Debate => "debate",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Parallel => "parallel",
-            Self::Debate => "debate",
-        }
-    }
-}
-
 /// Root span of a review or debate run, exported as `review` / `debate`. The body records
 /// `nitpicker.session.id` once the logger exists; `record_run` closes the outcome fields.
 pub fn run_span(mode: RunMode, task: &RunTask<'_>, reviewers: usize) -> Span {
     info_span!(
         "run",
-        otel.name = mode.span_name(),
+        otel.name = match mode {
+            RunMode::Parallel => "review",
+            RunMode::Debate { .. } => "debate",
+        },
         otel.status_code = Empty,
         nitpicker.mode = mode.label(),
         nitpicker.task = task.kind(),
@@ -139,16 +118,15 @@ pub fn run_span(mode: RunMode, task: &RunTask<'_>, reviewers: usize) -> Span {
 
 /// Run the body under its root span and close the outcome fields: `nitpicker.degraded` and the
 /// usage totals on success, `otel.status_code = ERROR` on failure.
-pub async fn record_run<T>(
+pub async fn record_run(
     span: Span,
-    body: impl Future<Output = Result<T>>,
-    summary: impl FnOnce(&T) -> (bool, &UsageReport),
-) -> Result<T> {
+    body: impl Future<Output = Result<RunOutcome>>,
+) -> Result<RunOutcome> {
     let result = body.instrument(span.clone()).await;
     match &result {
         Ok(outcome) => {
-            let (degraded, usage) = summary(outcome);
-            span.record("nitpicker.degraded", degraded);
+            let usage = &outcome.usage;
+            span.record("nitpicker.degraded", outcome.degraded);
             span.record("gen_ai.usage.input_tokens", usage.input_tokens);
             span.record("gen_ai.usage.output_tokens", usage.output_tokens);
         }
