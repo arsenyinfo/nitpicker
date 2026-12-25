@@ -411,7 +411,8 @@ mod tests {
     }
 
     /// The formatter must not gain a span-scope prefix just because a span-consuming layer is
-    /// attached, and that layer must still see the span the formatter ignores.
+    /// attached, and that layer must still see the span the formatter ignores. The default
+    /// filter drops `rig_core::driver` warnings but keeps its errors.
     #[test]
     fn formatter_ignores_spans_while_the_export_layer_sees_them() {
         let sink = Sink::default();
@@ -423,7 +424,7 @@ mod tests {
             .with_ansi(false)
             .with_target(false)
             .compact()
-            .with_filter(EnvFilter::new("warn").and(filter_fn(|meta| !meta.is_span())));
+            .with_filter(default_env_filter("info").and(filter_fn(|meta| !meta.is_span())));
         let subscriber = tracing_subscriber::registry()
             .with(fmt_layer)
             .with(names.clone().with_filter(filter_fn(exported_span)));
@@ -433,40 +434,20 @@ mod tests {
             let foreign = info_span!(target: "hyper_util::client", "connect");
             let _foreign = foreign.enter();
             warn!("boom");
-            tracing::info!("hidden by the level filter");
+            tracing::debug!("hidden by the level filter");
+            tracing::warn!(target: "rig_core::driver", "skipping unmodeled wire payload");
+            tracing::error!(target: "rig_core::driver", "driver fatal");
         });
 
         let output = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(output.lines().count(), 1, "{output:?}");
+        assert_eq!(output.lines().count(), 2, "{output:?}");
         assert!(output.contains("boom"), "{output:?}");
+        assert!(output.contains("driver fatal"), "{output:?}");
+        assert!(!output.contains("skipping unmodeled"), "{output:?}");
         assert!(
             !output.contains("chat"),
             "span scope leaked into the log line: {output:?}"
         );
         assert_eq!(*names.0.lock().unwrap(), vec!["chat"]);
-    }
-
-    #[test]
-    fn default_filter_silences_rig_core_driver_warnings_but_keeps_errors() {
-        let sink = Sink::default();
-        let writer_sink = sink.clone();
-        let fmt_layer = tracing_subscriber::fmt::layer()
-            .with_writer(move || writer_sink.clone())
-            .without_time()
-            .with_ansi(false)
-            .with_target(false)
-            .compact()
-            .with_filter(default_env_filter("info").and(filter_fn(|meta| !meta.is_span())));
-        let subscriber = tracing_subscriber::registry().with(fmt_layer);
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(target: "rig_core::driver", "skipping unmodeled wire payload");
-            tracing::error!(target: "rig_core::driver", "driver fatal");
-            tracing::warn!(target: "nitpicker", "real warning");
-        });
-
-        let output = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        assert!(!output.contains("skipping unmodeled"), "{output:?}");
-        assert!(output.contains("driver fatal"), "{output:?}");
-        assert!(output.contains("real warning"), "{output:?}");
     }
 }

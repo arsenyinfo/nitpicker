@@ -927,9 +927,8 @@ mod tests {
             agent: &str,
             turn: usize,
             tool: &str,
-            args: serde_json::Value,
+            args: &serde_json::Value,
             status: &str,
-            model: Option<&str>,
         ) -> ToolCallRecord {
             ToolCallRecord {
                 ts_unix_ms: ts,
@@ -937,96 +936,37 @@ mod tests {
                 depth: usize::from(agent.contains("subagent")),
                 turn,
                 tool: tool.to_string(),
-                args,
+                args: args.clone(),
                 status: status.to_string(),
                 spawned_agent: None,
                 result: None,
-                model: model.map(str::to_string),
+                model: Some("m".to_string()),
             }
         }
 
-        fn spawned(mut record: ToolCallRecord, agent: &str) -> ToolCallRecord {
-            record.spawned_agent = Some(agent.to_string());
-            record
-        }
-
-        let grep_args = serde_json::json!({"pattern": "needle", "path": "src"});
-        let spawn_args = serde_json::json!({"task": "inspect"});
+        let grep = serde_json::json!({"pattern": "needle", "path": "src"});
+        let read = serde_json::json!({"path": "src/main.rs"});
+        let spawn = |ts, status, agent: &str| ToolCallRecord {
+            spawned_agent: Some(agent.to_string()),
+            ..record(
+                ts,
+                "reviewer",
+                2,
+                "spawn_subagent",
+                &serde_json::json!({"task": "inspect"}),
+                status,
+            )
+        };
         let session = SessionData {
             name: "s".to_string(),
             records: vec![
-                record(
-                    10,
-                    "reviewer",
-                    1,
-                    "grep",
-                    grep_args.clone(),
-                    "ok",
-                    Some("m"),
-                ),
-                record(
-                    20,
-                    "reviewer/subagent-1",
-                    1,
-                    "grep",
-                    grep_args,
-                    "ok",
-                    Some("m"),
-                ),
-                spawned(
-                    record(
-                        30,
-                        "reviewer",
-                        2,
-                        "spawn_subagent",
-                        spawn_args.clone(),
-                        "started",
-                        Some("m"),
-                    ),
-                    "reviewer/subagent-2",
-                ),
-                spawned(
-                    record(
-                        31,
-                        "reviewer",
-                        2,
-                        "spawn_subagent",
-                        spawn_args.clone(),
-                        "error",
-                        Some("m"),
-                    ),
-                    "reviewer/subagent-2",
-                ),
-                spawned(
-                    record(
-                        32,
-                        "reviewer",
-                        2,
-                        "spawn_subagent",
-                        spawn_args,
-                        "started",
-                        Some("m"),
-                    ),
-                    "reviewer/subagent-3",
-                ),
-                record(
-                    40,
-                    "reviewer",
-                    3,
-                    "read_file",
-                    serde_json::json!({"path": "src/main.rs"}),
-                    "ok",
-                    Some("m"),
-                ),
-                record(
-                    41,
-                    "reviewer",
-                    3,
-                    "read_file",
-                    serde_json::json!({"path": "src/main.rs"}),
-                    "ok",
-                    Some("m"),
-                ),
+                record(10, "reviewer", 1, "grep", &grep, "ok"),
+                record(20, "reviewer/subagent-1", 1, "grep", &grep, "ok"),
+                spawn(30, "started", "reviewer/subagent-2"),
+                spawn(31, "error", "reviewer/subagent-2"),
+                spawn(32, "started", "reviewer/subagent-3"),
+                record(40, "reviewer", 3, "read_file", &read, "ok"),
+                record(41, "reviewer", 3, "read_file", &read, "ok"),
             ],
             aggregation: None,
             attribution: None,

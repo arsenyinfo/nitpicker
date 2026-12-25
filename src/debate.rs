@@ -1399,10 +1399,10 @@ mod tests {
         );
     }
 
-    /// The meta input must state each surviving lane's preset and convergence status —
-    /// unresolved disagreement has to arrive labelled as such.
+    /// The meta input must state each surviving lane's preset, convergence and degradation —
+    /// unresolved disagreement and partial dialogue have to arrive labelled as such.
     #[test]
-    fn lane_sections_carry_preset_names_and_convergence_state() {
+    fn lane_sections_carry_preset_names_convergence_and_degradation() {
         let mut converged_lane = lane(Some("security"), &[("Reviewer", 1, "finding X")]);
         converged_lane.converged = true;
         let open_lane = lane(Some("tone"), &[("Validator", 1, "disputed Y")]);
@@ -1411,14 +1411,13 @@ mod tests {
         for needle in ["security", "tone", "finding X", "disputed Y"] {
             assert!(sections.contains(needle), "missing {needle}");
         }
-        // convergence state must be represented, whatever its wording: the same lane
-        // renders differently converged vs not
-        let mut reopened = lane(Some("security"), &[("Reviewer", 1, "finding X")]);
-        reopened.converged = false;
-        assert_ne!(
-            lane_sections(&[&converged_lane]),
-            lane_sections(&[&reopened])
-        );
+        // each state must be represented, whatever its wording: the same lane renders
+        // differently converged or degraded than open
+        let open = lane(Some("security"), &[("Reviewer", 1, "finding X")]);
+        let mut degraded = lane(Some("security"), &[("Reviewer", 1, "finding X")]);
+        degraded.degraded = true;
+        assert_ne!(lane_sections(&[&converged_lane]), lane_sections(&[&open]));
+        assert_ne!(lane_sections(&[&degraded]), lane_sections(&[&open]));
     }
 
     /// A converged lane reaches the meta pruned to its final round — the closing verdicts
@@ -1470,18 +1469,6 @@ mod tests {
 
         let section = render_lane_transcript_section(&lanes[0], 5);
         assert!(section.contains("Lane failed"));
-    }
-
-    /// The plan's meta-input contract is {preset, transcript, converged, degraded}: a lane
-    /// whose dialogue is partial must arrive flagged, not as an ordinary transcript.
-    #[test]
-    fn degraded_lanes_are_marked_in_meta_sections() {
-        // degraded state must be represented per lane, whatever its wording: an identical
-        // lane renders differently degraded vs clean, and only the degraded lane changes
-        let clean = lane(Some("security"), &[("Reviewer", 1, "raw text")]);
-        let mut degraded = lane(Some("security"), &[("Reviewer", 1, "raw text")]);
-        degraded.degraded = true;
-        assert_ne!(lane_sections(&[&clean]), lane_sections(&[&degraded]));
     }
 
     #[test]

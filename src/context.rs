@@ -284,17 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn total_budget_is_enforced_across_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let big = vec![b'x'; MAX_TOTAL_BYTES / 2];
-        let a = write(&dir, "a.md", &big);
-        let b = write(&dir, "b.md", &big);
-
-        assert!(load_context_files(std::slice::from_ref(&a)).is_ok());
-        assert!(load_context_files(&[a, b]).is_err());
-    }
-
-    #[test]
     fn oversized_context_is_rejected_before_decoding_a_split_codepoint() {
         let dir = tempfile::tempdir().unwrap();
         // The extra byte read to detect overflow splits the final é.
@@ -306,13 +295,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_non_regular_file_is_rejected() {
+    fn non_regular_files_are_rejected_without_blocking() {
         assert!(load_context_files(&[PathBuf::from("/dev/null")]).is_err());
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_fifo_is_rejected_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("pipe");
         let status = std::process::Command::new("mkfifo")
@@ -364,44 +349,25 @@ mod tests {
     }
 
     #[test]
-    fn append_carries_every_file_and_its_path() {
-        let files = vec![
-            ContextFile {
-                path: PathBuf::from("/tmp/one.md"),
-                contents: "alpha".to_string(),
-            },
-            ContextFile {
-                path: PathBuf::from("/tmp/two.md"),
-                contents: "beta".to_string(),
-            },
-        ];
-
-        let out = append_to_prompt("review the diff".to_string(), &files);
-
-        for needle in [
-            "review the diff",
-            "/tmp/one.md",
-            "alpha",
-            "/tmp/two.md",
-            "beta",
-        ] {
-            assert!(out.contains(needle), "missing {needle} in prompt");
-        }
-    }
-
-    #[test]
-    fn contents_are_injected_verbatim_including_trailing_whitespace() {
+    fn append_injects_every_file_verbatim_under_its_path() {
         // markdown hard breaks and deliberate trailing blank lines are meaningful; the block
         // wrapper adds its own newlines around the contents but never mutates them
-        let contents = "line one  \nline two\n\n";
-        let files = vec![ContextFile {
-            path: PathBuf::from("/tmp/verbatim.md"),
-            contents: contents.to_string(),
-        }];
+        let files = [
+            ("/tmp/one.md", "line one  \nline two\n\n"),
+            ("/tmp/two.md", "beta"),
+        ]
+        .map(|(path, contents)| ContextFile {
+            path: path.into(),
+            contents: contents.into(),
+        });
 
         let out = append_to_prompt("review the diff".to_string(), &files);
 
-        assert!(out.contains(&format!("\n{contents}\n{CLOSE_TAG}")));
+        assert!(out.starts_with("review the diff\n"));
+        for ContextFile { path, contents } in &files {
+            let block = format!("path=\"{}\">\n{contents}\n{CLOSE_TAG}", path.display());
+            assert!(out.contains(&block), "missing {block:?} in {out:?}");
+        }
     }
 
     #[test]

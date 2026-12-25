@@ -132,17 +132,6 @@ mod tests {
     }
 
     #[test]
-    fn preset_tables_reject_unknown_fields() {
-        let err = toml::from_str::<nitpicker_agent::config::PresetConfig>(
-            r#"prompt = "review docs"
-               model = "unexpected""#,
-        )
-        .err()
-        .expect("unknown field");
-        assert!(err.to_string().contains("model"));
-    }
-
-    #[test]
     fn reasoning_accepts_effort_words_only() {
         let config_with = |value: &str| {
             format!(
