@@ -172,6 +172,15 @@ pub struct SessionWriter {
 }
 
 impl SessionWriter {
+    #[cfg(test)]
+    pub(crate) fn at(root: &Path, relative_path: &str) -> Self {
+        Self {
+            root: Arc::new(root.to_path_buf()),
+            relative_path: PathBuf::from(relative_path),
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
     pub async fn append_tool_call(&self, record: &ToolCallRecord) -> Result<()> {
         let path = self.root.join(&self.relative_path);
         if let Some(parent) = path.parent() {
@@ -230,11 +239,7 @@ mod tests {
     #[tokio::test]
     async fn appended_record_is_durable_and_parseable_on_return() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = SessionWriter {
-            root: Arc::new(dir.path().to_path_buf()),
-            relative_path: PathBuf::from("agent.jsonl"),
-            write_lock: Arc::new(Mutex::new(())),
-        };
+        let writer = SessionWriter::at(dir.path(), "agent.jsonl");
         let record = ToolCallRecord {
             ts_unix_ms: 1,
             agent: "reviewer-1-x".to_string(),

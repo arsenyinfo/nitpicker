@@ -30,6 +30,8 @@ const MAX_CYCLE_REPETITIONS: usize = 2;
 const TOOL_CALL_HISTORY_WINDOW: usize = 8;
 const MAX_SUBAGENT_DEPTH: usize = 2;
 const MAX_CONSECUTIVE_BLOCKED_TOOL_CALLS: usize = 3;
+const CYCLE_BREAK_NOTE: &str = "Note: you were stuck in a repetitive tool-call loop. \
+     Avoid repeating the same tool calls. Try a different approach.";
 const FINAL_TURN_WRAP_UP_PROMPT: &str = include_str!("../prompts/final-turn-wrap-up.md");
 
 fn terminal_submission_prompt(terminal_tools: &[String]) -> String {
@@ -807,11 +809,7 @@ async fn run_agent_inner(
                     &mut totals,
                 )
                 .await;
-                let cycle_break_msg = Message::user(
-                    "Note: you were stuck in a repetitive tool-call loop. \
-                     Avoid repeating the same tool calls. Try a different approach."
-                        .to_string(),
-                );
+                let cycle_break_msg = Message::user(CYCLE_BREAK_NOTE.to_string());
                 if let Some(last) = history.last_mut() {
                     *last = cycle_break_msg.clone();
                 }
@@ -1418,6 +1416,7 @@ async fn log_compaction(
 mod tests {
     use super::*;
     use crate::llm::{CompletionResponse, FinishReason, LLMClient};
+    use crate::scripted::{script_client, tool_call, turn};
     use rig_core::completion::AssistantContent;
     use rig_core::completion::message::{CallId, ToolCall, ToolFunction};
 
@@ -1825,94 +1824,335 @@ mod tests {
         assert!(message.contains("output token limit"));
     }
 
+    fn script_config(
+        script: Vec<Result<CompletionResponse>>,
+        max_turns: usize,
+        compact_threshold: Option<u64>,
+    ) -> AgentConfig {
+        AgentConfig {
+            name: "top".to_string(),
+            session_agent: "reviewer-0-top".to_string(),
+            model: "scripted-model".to_string(),
+            max_turns,
+            max_tokens: None,
+            compact_threshold,
+            system_prompt: "system".to_string(),
+            subagent_system_prompt: None,
+            client: script_client(script).0,
+            depth: AgentDepth::TopLevel,
+            terminal_tools: Vec::new(),
+            empty_response_nudge: None,
+            max_empty_responses: 0,
+            subagent_counter: Arc::new(AtomicUsize::new(0)),
+            llm_semaphore: Arc::new(Semaphore::new(4)),
+            progress: None,
+            project_context: None,
+            session_writer: None,
+            cache_breakpoints: Default::default(),
+        }
+    }
+
+    fn tools() -> HashMap<String, Arc<dyn Tool>> {
+        let mut tools = crate::tools::all_tools();
+        add_spawn_subagent_tool(&mut tools);
+        tools
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Progress(usize, usize, usize, Option<String>);
+
+    struct Recorded {
+        result: AgentResult,
+        requests: Vec<Completion>,
+        records: Vec<ToolCallRecord>,
+        progress: Vec<Progress>,
+    }
+
+    /// Runs a scripted agent over a repo holding `a.txt`, recording what it sent to the model,
+    /// wrote to its trajectory, and reported as progress.
+    async fn record_run(
+        script: Vec<Result<CompletionResponse>>,
+        configure: impl FnOnce(&mut AgentConfig),
+    ) -> Recorded {
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().canonicalize().unwrap();
+        std::fs::write(work_dir.join("a.txt"), "hello\n").unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let (client, requests) = script_client(script);
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let mut config = script_config(Vec::new(), 5, None);
+        config.client = client;
+        config.session_writer = Some(SessionWriter::at(logs.path(), "agent.jsonl"));
+        let reported = Arc::clone(&progress);
+        config.progress = Some(Arc::new(move |p: AgentProgress| {
+            reported.lock().unwrap().push(Progress(
+                p.turns,
+                p.tool_calls,
+                p.subagents_spawned,
+                p.last_subagent,
+            ));
+        }));
+        configure(&mut config);
+        let result = run_agent(config, "go", &tools(), &work_dir).await.unwrap();
+        let records = std::fs::read_to_string(logs.path().join("agent.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let requests = requests.lock().unwrap().clone();
+        let progress = std::mem::take(&mut *progress.lock().unwrap());
+        Recorded {
+            result,
+            requests,
+            records,
+            progress,
+        }
+    }
+
+    fn text_turn(text: &str) -> Result<CompletionResponse> {
+        turn(vec![AssistantContent::text(text)], 1)
+    }
+
+    /// The tool results a message carries, as `(text, is_error)`.
+    fn tool_results(message: &Message) -> Vec<(String, bool)> {
+        let Message::User { content } = message else {
+            return Vec::new();
+        };
+        content
+            .iter()
+            .filter_map(|item| match item {
+                UserContent::ToolResult(result) => {
+                    let text = result
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ToolResultContent::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    Some((text, result.is_error))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(turn, tool, status, spawned_agent, has a result)`: what `reflect` pairs and counts on.
+    fn record_shape(record: &ToolCallRecord) -> (usize, &str, &str, Option<&str>, bool) {
+        (
+            record.turn,
+            &record.tool,
+            &record.status,
+            record.spawned_agent.as_deref(),
+            record.result.is_some(),
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "pins a fix that lands in a later commit"]
+    async fn each_tool_call_outcome_is_answered_and_recorded_once() {
+        let read = |id| tool_call(id, "read_file", json!({"path": "a.txt"}));
+        let AssistantContent::ToolCall(mut truncated) = tool_call("c6", "grep", json!({})) else {
+            unreachable!()
+        };
+        truncated.function.invalid_arguments = Some("{\"pattern".to_string());
+        let run = record_run(
+            vec![
+                turn(
+                    vec![
+                        read("c1"),
+                        read("c2"),
+                        read("c3"),
+                        tool_call("c4", "read_file", json!({"path": "missing.txt"})),
+                        tool_call("c5", "made_up_tool", json!({})),
+                        AssistantContent::ToolCall(truncated),
+                        tool_call("c7", "spawn_subagent", json!({"task": " "})),
+                    ],
+                    1,
+                ),
+                text_turn("done"),
+            ],
+            |_| {},
+        )
+        .await;
+
+        let results = tool_results(&run.requests[1].prompt);
+        let errors: Vec<bool> = results.iter().map(|(_, is_error)| *is_error).collect();
+        assert_eq!(errors, [false, false, true, true, true, true, true]);
+
+        // the wave runs concurrently, so records land in completion order
+        let mut shapes: Vec<_> = run.records.iter().map(record_shape).collect();
+        shapes.sort();
+        assert_eq!(
+            shapes,
+            [
+                (1, "grep", "error", None, true),
+                (1, "made_up_tool", "error", None, true),
+                (1, "read_file", "blocked_cycle", None, false),
+                (1, "read_file", "error", None, true),
+                (1, "read_file", "ok", None, false),
+                (1, "read_file", "ok", None, false),
+                (1, "spawn_subagent", "error", None, true),
+            ]
+        );
+        // an error record carries the text the model was given
+        for record in run.records.iter().filter(|r| r.status == "error") {
+            let logged = record.result.as_ref().unwrap();
+            assert!(results.iter().any(|(text, _)| text == logged));
+        }
+        assert_eq!(run.result.subagents_spawned, 0);
+    }
+
+    #[tokio::test]
+    async fn a_successful_spawn_logs_only_its_start_and_folds_its_counters() {
+        let spawn = tool_call("c1", "spawn_subagent", json!({"task": "look around\nmore"}));
+        let finish = tool_call(
+            "f1",
+            "finish",
+            json!({"result": "Error: is a legitimate result"}),
+        );
+        let run = record_run(
+            vec![
+                turn(vec![spawn], 10),
+                turn(vec![finish], 5),
+                text_turn("done"),
+            ],
+            |_| {},
+        )
+        .await;
+
+        let child = Some("reviewer-0-top/subagent-1");
+        assert_eq!(
+            run.records.iter().map(record_shape).collect::<Vec<_>>(),
+            [
+                (1, "spawn_subagent", "started", child, false),
+                (1, "finish", "ok", None, false),
+            ]
+        );
+        assert_eq!(
+            tool_results(&run.requests[2].prompt),
+            [("Error: is a legitimate result".to_string(), false)]
+        );
+        assert_eq!(
+            run.progress,
+            [
+                Progress(1, 1, 0, None),
+                Progress(1, 1, 1, Some("look around".to_string())),
+                Progress(1, 2, 1, None),
+                Progress(2, 2, 1, None),
+            ]
+        );
+        assert_eq!(run.result.tool_calls, 2);
+        assert_eq!(run.result.usage.input_tokens, 16);
+    }
+
+    #[tokio::test]
+    async fn a_failed_spawn_logs_one_error_paired_with_its_start() {
+        let spawn = tool_call("c1", "spawn_subagent", json!({"task": "look around"}));
+        let run = record_run(
+            vec![
+                turn(vec![spawn], 10),
+                Err(eyre::eyre!("provider down")),
+                text_turn("done"),
+            ],
+            |_| {},
+        )
+        .await;
+
+        let child = Some("reviewer-0-top/subagent-1");
+        assert_eq!(
+            run.records.iter().map(record_shape).collect::<Vec<_>>(),
+            [
+                (1, "spawn_subagent", "started", child, false),
+                (1, "spawn_subagent", "error", child, true),
+            ]
+        );
+        assert_eq!(
+            tool_results(&run.requests[2].prompt),
+            [("Error: provider down".to_string(), true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_successful_finish_of_a_wave_wins() {
+        for last in ["second", ""] {
+            let run = record_run(
+                vec![
+                    turn(
+                        vec![tool_call("c1", "spawn_subagent", json!({"task": "look"}))],
+                        1,
+                    ),
+                    turn(
+                        vec![
+                            tool_call("f1", "finish", json!({"result": "first"})),
+                            tool_call("f2", "finish", json!({"result": last})),
+                            tool_call("f3", "finish", json!({"wrong": "rejected"})),
+                        ],
+                        1,
+                    ),
+                    text_turn("done"),
+                ],
+                |_| {},
+            )
+            .await;
+            assert_eq!(
+                tool_results(&run.requests[2].prompt),
+                [(last.to_string(), false)]
+            );
+        }
+    }
+
+    /// Five identical calls: the last three are blocked, which forces a cycle-break compaction.
+    fn stuck_turn() -> Result<CompletionResponse> {
+        let read = |i| tool_call(&format!("c{i}"), "read_file", json!({"path": "a.txt"}));
+        turn((0..5).map(read).collect(), 1)
+    }
+
+    #[tokio::test]
+    async fn cycle_break_continues_from_the_summary_and_the_note() {
+        let run = record_run(
+            vec![
+                stuck_turn(),
+                text_turn("<summary>so far</summary>"),
+                text_turn("done"),
+            ],
+            |_| {},
+        )
+        .await;
+
+        let next = &run.requests[2];
+        assert_eq!(next.prompt, Message::user(CYCLE_BREAK_NOTE));
+        assert_eq!(next.history.len(), 1);
+        assert!(next.history[0].rag_text().unwrap().contains("so far"));
+        let compact = run.records.iter().find(|r| r.tool == "compact").unwrap();
+        assert_eq!(record_shape(compact), (2, "compact", "ok", None, true));
+    }
+
+    #[tokio::test]
+    #[ignore = "pins a fix that lands in a later commit"]
+    async fn a_failed_cycle_break_compaction_keeps_the_tool_results() {
+        let run = record_run(
+            vec![
+                stuck_turn(),
+                Err(eyre::eyre!("summarizer down")),
+                Err(eyre::eyre!("summarizer down again")),
+                text_turn("done"),
+            ],
+            |_| {},
+        )
+        .await;
+
+        let next = &run.requests[3];
+        assert_eq!(next.prompt, Message::user(CYCLE_BREAK_NOTE));
+        assert_eq!(next.history.len(), 3);
+        assert_eq!(tool_results(next.history.last().unwrap()).len(), 5);
+    }
+
     mod spans {
         use super::*;
         use crate::telemetry::capture::{CapturedSpan, SpanCapture};
 
         const SECRET: &str = "SENTINEL-9c1e";
-
-        /// Replays scripted completions in order; parent and subagent share the queue, and the
-        /// loop is sequential enough that the order is deterministic.
-        struct ScriptClient {
-            script: Mutex<VecDeque<Result<CompletionResponse>>>,
-        }
-
-        impl LLMClient for ScriptClient {
-            async fn completion(&self, _completion: Completion) -> Result<CompletionResponse> {
-                self.script
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pop_front()
-                    .expect("script exhausted")
-            }
-        }
-
-        fn tool_call(id: &str, name: &str, args: Value) -> AssistantContent {
-            AssistantContent::ToolCall(ToolCall::new(
-                CallId::from_wire(id),
-                ToolFunction::new(ToolName::new(name).unwrap(), args),
-            ))
-        }
-
-        fn turn(contents: Vec<AssistantContent>, input_tokens: u64) -> Result<CompletionResponse> {
-            let finish_reason = match contents
-                .iter()
-                .any(|c| matches!(c, AssistantContent::ToolCall(_)))
-            {
-                true => FinishReason::ToolUse,
-                false => FinishReason::Stop,
-            };
-            Ok(CompletionResponse {
-                choice: contents,
-                origin: None,
-                finish_reason,
-                usage: TokenUsage {
-                    input_tokens,
-                    output_tokens: 1,
-                    total_tokens: input_tokens + 1,
-                    cached_input_tokens: 0,
-                    cache_creation_input_tokens: 0,
-                },
-                selected_model: None,
-            })
-        }
-
-        fn script_config(
-            script: Vec<Result<CompletionResponse>>,
-            max_turns: usize,
-            compact_threshold: Option<u64>,
-        ) -> AgentConfig {
-            AgentConfig {
-                name: "top".to_string(),
-                session_agent: "reviewer-0-top".to_string(),
-                model: "scripted-model".to_string(),
-                max_turns,
-                max_tokens: None,
-                compact_threshold,
-                system_prompt: "system".to_string(),
-                subagent_system_prompt: None,
-                client: ScriptClient {
-                    script: Mutex::new(script.into()),
-                }
-                .into_arc(),
-                depth: AgentDepth::TopLevel,
-                terminal_tools: Vec::new(),
-                empty_response_nudge: None,
-                max_empty_responses: 0,
-                subagent_counter: Arc::new(AtomicUsize::new(0)),
-                llm_semaphore: Arc::new(Semaphore::new(4)),
-                progress: None,
-                project_context: None,
-                session_writer: None,
-                cache_breakpoints: Default::default(),
-            }
-        }
-
-        fn tools() -> HashMap<String, Arc<dyn Tool>> {
-            let mut tools = crate::tools::all_tools();
-            add_spawn_subagent_tool(&mut tools);
-            tools
-        }
 
         fn only(mut spans: Vec<CapturedSpan>) -> CapturedSpan {
             assert_eq!(spans.len(), 1, "expected exactly one span, got {spans:?}");

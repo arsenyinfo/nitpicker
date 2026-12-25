@@ -373,3 +373,127 @@ fn extract_tag(text: &str, tag: &str) -> Option<String> {
         Some(content.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scripted::{script_client, turn};
+
+    fn reply(text: &str) -> Result<CompletionResponse> {
+        turn(vec![AssistantContent::text(text)], 10)
+    }
+
+    fn thread() -> Vec<Message> {
+        vec![Message::user("task"), Message::assistant("working")]
+    }
+
+    async fn compact(
+        script: Vec<Result<CompletionResponse>>,
+    ) -> (
+        Result<CompactionOutcome>,
+        Vec<Message>,
+        Message,
+        Vec<Completion>,
+    ) {
+        let (client, requests) = script_client(script);
+        let mut history = thread();
+        let mut prompt = Message::user("pending");
+        let outcome = compact_history(
+            &Semaphore::new(1),
+            client,
+            "summarizer",
+            Some(77),
+            "role",
+            &mut history,
+            &mut prompt,
+            4,
+            TokenUsage::default(),
+        )
+        .await
+        .map(|outcome| outcome.expect("a non-empty history is always summarized"));
+        let requests = requests.lock().unwrap().clone();
+        (outcome, history, prompt, requests)
+    }
+
+    #[tokio::test]
+    #[ignore = "pins a fix that lands in a later commit"]
+    async fn corrections_replay_the_exchange_in_order() {
+        let (outcome, history, prompt, requests) = compact(vec![
+            reply("no tags"),
+            reply("still none"),
+            reply("<summary>third time</summary>"),
+        ])
+        .await;
+
+        assert_eq!(outcome.unwrap().summary, "third time");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1], prompt);
+        assert_eq!(requests[0].history, thread());
+        let correction = Message::user(MISSING_SUMMARY_CORRECTION);
+        let mut exchange = thread();
+        exchange.push(requests[0].prompt.clone());
+        exchange.push(Message::assistant("no tags"));
+        assert_eq!(requests[1].history, exchange);
+        assert_eq!(requests[1].prompt, correction);
+        exchange.push(correction.clone());
+        exchange.push(Message::assistant("still none"));
+        assert_eq!(requests[2].history, exchange);
+        assert_eq!(requests[2].prompt, correction);
+        for request in &requests {
+            assert_eq!(request.max_tokens, Some(77));
+            assert_eq!(request.tool_choice, Some(ToolChoice::None));
+            assert!(request.tools.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_in_context_pass_restarts_from_a_rendered_transcript() {
+        let (outcome, _, _, requests) = compact(vec![
+            reply("no tags"),
+            Err(eyre::eyre!("provider down")),
+            reply("no tags either"),
+            reply("<summary>from transcript</summary>"),
+        ])
+        .await;
+
+        assert_eq!(outcome.unwrap().summary, "from transcript");
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].history.is_empty());
+        let transcript = requests[2].prompt.rag_text().unwrap();
+        assert!(transcript.contains("[assistant]: working"));
+        assert_eq!(
+            requests[3].history,
+            [
+                requests[2].prompt.clone(),
+                Message::assistant("no tags either")
+            ]
+        );
+        assert_eq!(requests[3].prompt, Message::user(WRAP_SUMMARY_CORRECTION));
+    }
+
+    #[tokio::test]
+    async fn exhausted_compaction_reports_the_last_reply_and_leaves_the_history() {
+        let script = (0..6).map(|i| reply(&format!("reply {i}"))).collect();
+        let (outcome, history, prompt, requests) = compact(script).await;
+
+        assert_eq!(requests.len(), 2 * (1 + COMPACTION_MAX_CORRECTIONS));
+        assert!(outcome.err().unwrap().to_string().ends_with("reply 5"));
+        assert_eq!(history, thread());
+        assert_eq!(prompt, Message::user("pending"));
+    }
+
+    #[tokio::test]
+    #[ignore = "pins a fix that lands in a later commit"]
+    async fn usage_includes_the_replies_that_were_rejected_on_the_way() {
+        let (outcome, ..) = compact(vec![
+            reply("no tags"),
+            Err(eyre::eyre!("provider down")),
+            reply("no tags either"),
+            reply("<summary>ok</summary>"),
+        ])
+        .await;
+        let usage = outcome.unwrap().usage;
+        assert_eq!((usage.input_tokens, usage.output_tokens), (30, 3));
+        assert_eq!(usage.total_tokens, 33);
+    }
+}
