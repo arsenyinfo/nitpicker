@@ -640,8 +640,8 @@ pub struct AlloySlot {
     pub max_tokens: Option<u64>,
 }
 
-/// Run-local allowance shared by routes on the same subscription. An exhausted
-/// short-term retry budget disables just the individual route.
+/// Run-local allowance shared by routes on the same subscription. Only an
+/// explicit subscription limit can disable other routes.
 #[derive(Clone, Default)]
 pub struct SharedQuota(Arc<AtomicBool>);
 
@@ -688,7 +688,7 @@ impl FallbackSlot {
     }
 
     fn mark_unavailable(&self, class: ProviderFailureClass) {
-        if class == ProviderFailureClass::PermanentQuota
+        if class == ProviderFailureClass::PermanentQuota(QuotaScope::Subscription)
             && let Some(quota) = &self.quota
         {
             quota.0.store(true, Ordering::Release);
@@ -1042,7 +1042,7 @@ fn retry_policy_for(class: ProviderFailureClass) -> RetryPolicy {
     match class {
         // A rolling subscription allowance measured in hours cannot recover within this command.
         // Surface it immediately so fallback can move on instead of entering the 429 backoff loop.
-        ProviderFailureClass::PermanentQuota => RetryPolicy {
+        ProviderFailureClass::PermanentQuota(_) => RetryPolicy {
             retry: false,
             max_attempts: 0,
             base_backoff_ms: 0,
@@ -1104,8 +1104,6 @@ const PERMANENT_QUOTA_ERROR_CODES: &[&str] = &[
     "insufficient_quota",
     "usage_limit_reached",
     "billing_hard_limit_reached",
-    // OpenCode Go: shared rolling, weekly or monthly allowance (GoUsageLimitError).
-    "gousagelimiterror",
     // Grok CLI
     "subscription:free-usage-exhausted",
     "subscription:usage-exhausted",
@@ -1128,9 +1126,15 @@ const PERMANENT_QUOTA_ERROR_CODES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotaScope {
+    Route,
+    Subscription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderFailureClass {
     Server,
-    PermanentQuota,
+    PermanentQuota(QuotaScope),
     RateLimit,
     Transport,
     ContextLength,
@@ -1140,14 +1144,14 @@ enum ProviderFailureClass {
 
 impl ProviderFailureClass {
     fn is_sticky(self) -> bool {
-        matches!(self, Self::PermanentQuota | Self::RateLimit)
+        matches!(self, Self::PermanentQuota(_) | Self::RateLimit)
     }
 
     /// Stable `error.type` vocabulary for the `llm.attempt` span.
     fn as_str(self) -> &'static str {
         match self {
             Self::Server => "server",
-            Self::PermanentQuota => "permanent_quota",
+            Self::PermanentQuota(_) => "permanent_quota",
             Self::RateLimit => "rate_limit",
             Self::Transport => "transport",
             Self::ContextLength => "context_length",
@@ -1347,6 +1351,11 @@ fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
     if status.is_some_and(|status| (500..600).contains(&status)) {
         return ProviderFailureClass::Server;
     }
+    // Go can also forward a model vendor's own quota errors. Only Go's allowance
+    // error is evidence that the other models on that subscription are blocked.
+    if facts.has_code(&["gousagelimiterror"]) {
+        return ProviderFailureClass::PermanentQuota(QuotaScope::Subscription);
+    }
     // Structured quota/billing signals take precedence over message heuristics and generic 4xx/429.
     // HTTP 402 (Payment Required) always indicates exhausted credits/balance (OpenRouter, etc.).
     if status == Some(402)
@@ -1356,7 +1365,7 @@ fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
             .iter()
             .any(|message| is_long_window_quota_message(message))
     {
-        return ProviderFailureClass::PermanentQuota;
+        return ProviderFailureClass::PermanentQuota(QuotaScope::Route);
     }
     if facts.has_code(RATE_LIMIT_ERROR_CODES) || status == Some(429) {
         return ProviderFailureClass::RateLimit;
@@ -1410,7 +1419,10 @@ fn is_rate_limit_error(err: &eyre::Report) -> bool {
 
 #[cfg(test)]
 fn is_long_window_quota_error(err: &eyre::Report) -> bool {
-    classify_provider_failure(err) == ProviderFailureClass::PermanentQuota
+    matches!(
+        classify_provider_failure(err),
+        ProviderFailureClass::PermanentQuota(_)
+    )
 }
 
 /// Narrow fallback for providers that report quota/balance exhaustion under a generic error type
@@ -2838,12 +2850,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn only_exhausted_allowances_disable_other_models_sharing_the_quota() {
-        for (status, code, expected, available) in [
-            (429, "GoUsageLimitError", "other", vec![2]),
-            (429, "RateLimitError", "second", vec![1, 2]),
-            (503, "GoUsageLimitError", "second", vec![0, 1, 2]),
+        for (status, detail, expected, available) in [
+            (429, json!({"type":"GoUsageLimitError"}), "other", vec![2]),
+            (429, json!({"type":"RateLimitError"}), "second", vec![1, 2]),
+            (
+                429,
+                json!({"type":"rate_limit_error","code":"1308","message":"limit"}),
+                "second",
+                vec![1, 2],
+            ),
+            (
+                503,
+                json!({"type":"GoUsageLimitError"}),
+                "second",
+                vec![0, 1, 2],
+            ),
         ] {
-            let error = provider_error(Some(status), &json!({"error":{"type":code}}).to_string());
+            let error = provider_error(Some(status), &json!({"error":detail}).to_string());
             let quota = SharedQuota::default();
             let (first, _) = scripted_slot("first", vec![Err(error)]);
             let (second, _) = recording_slot("second", None, false);
