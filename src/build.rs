@@ -420,11 +420,10 @@ impl Tool for BashTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: ToolName::new("bash").unwrap(),
-            annotations: Default::default(),
-            description: "Run a bash command in the repository root. Returns the exit code, stdout, and stderr (each clipped to 20,000 bytes: the first 8,000 and the last 12,000, with a marker in between). No stdin; killed on timeout.".to_string(),
-            parameters: json!({
+        ToolDefinition::new(
+            ToolName::new("bash").unwrap(),
+            "Run a bash command in the repository root. Returns the exit code, stdout, and stderr (each clipped to 20,000 bytes: the first 8,000 and the last 12,000, with a marker in between). No stdin; killed on timeout.",
+            json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Command passed to `bash -c`"},
@@ -433,7 +432,7 @@ impl Tool for BashTool {
                 "required": ["command"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(

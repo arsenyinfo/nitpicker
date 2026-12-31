@@ -8,6 +8,9 @@ Notable user-visible changes are recorded here. The format follows
 
 ### Changed
 
+- Rig 0.48.0-rc.5 adds support for `reasoning` on OpenCode Console and Go models with
+  listed effort levels. Custom `nitpicker-agent` tools can use `ToolDefinition::new`
+  to supply defaults for Rig's new `strict` and `provenance` fields.
 - The warning that alloy has no effect also appears when debate is off in the config, not only with
   `--no-debate`; `pr` reports a missing second reviewer with the same error as the other commands.
 

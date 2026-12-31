@@ -278,11 +278,15 @@ Use an API key from [OpenCode Console](https://opencode.ai/console) and set
 Use the model ID without the provider prefix. Console's free chat models are
 restricted to the OpenCode client.
 
+Set `reasoning` to an effort the model supports, or omit it to keep the provider
+default. For example, `glm-5.3` accepts `low`, `high`, and `max`.
+
 ```toml
 [[reviewer]]
 name = "opencode-go"
 provider = "opencode-go"
 model = "glm-5.3"
+reasoning = "high"
 ```
 
 ---

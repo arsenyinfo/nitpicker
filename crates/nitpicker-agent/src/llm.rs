@@ -1783,12 +1783,9 @@ struct CacheMarkedChat {
 }
 
 impl rig_core::wire::Wire for CacheMarkedChat {
-    type Op = <openai::wire::Chat as rig_core::wire::Wire>::Op;
+    type Op = rig_core::operation::Completion;
     type Payload = rig_core::wire::Encoded;
-    type Frame = <openai::wire::Chat as rig_core::wire::Wire>::Frame;
-    type Event = <openai::wire::Chat as rig_core::wire::Wire>::Event;
-    type Decoder<'id> = <openai::wire::Chat as rig_core::wire::Wire>::Decoder<'id>;
-    type Reassembler = <openai::wire::Chat as rig_core::wire::Wire>::Reassembler;
+    type Frame = rig_core::wire::WireFrame;
 
     fn describe(&self) -> rig_core::wire::Descriptor<'_> {
         self.chat.describe()
@@ -1796,7 +1793,7 @@ impl rig_core::wire::Wire for CacheMarkedChat {
 
     fn encode(
         &self,
-        request: rig_core::wire::Request<Self>,
+        request: CompletionRequest,
         mode: rig_core::wire::Mode,
     ) -> std::result::Result<rig_core::wire::Encoded, rig_core::error::EncodeError> {
         let mut encoded = self.chat.encode(request, mode)?;
@@ -1817,12 +1814,8 @@ impl rig_core::wire::Wire for CacheMarkedChat {
         Ok(encoded)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> rig_core::wire::Reader<Self::Op, Self::Frame> {
         self.chat.decoder()
-    }
-
-    fn reassembler(&self) -> Self::Reassembler {
-        self.chat.reassembler()
     }
 }
 
@@ -2078,16 +2071,15 @@ pub(crate) mod tests {
         );
         let mut completion = test_completion();
         completion.model = "claude-test".to_string();
-        completion.tools = vec![rig_core::completion::ToolDefinition {
-            name: ToolName::new("read_file").unwrap(),
-            annotations: Default::default(),
-            description: "Read a file".to_string(),
-            parameters: json!({
+        completion.tools = vec![rig_core::completion::ToolDefinition::new(
+            ToolName::new("read_file").unwrap(),
+            "Read a file",
+            json!({
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
                 "required": ["path"]
             }),
-        }];
+        )];
 
         let reply = LLMClient::completion(&caching_client, completion)
             .await
@@ -2326,22 +2318,77 @@ pub(crate) mod tests {
         );
     }
 
+    fn go_at(listener: &TcpListener) -> Box<dyn LLMClientDyn> {
+        LLMProvider::OpenCode {
+            service: OpenCodeService::Go,
+            base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+            api_key_env: Some("NITPICKER_TEST_OPENCODE_LOOPBACK_KEY".to_string()),
+        }
+        .client_from_env()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn opencode_go_encodes_reasoning_on_each_api() {
+        let responses = json!({
+            "id": "resp_1", "object": "response", "model": "gpt-6-luna", "created_at": 1,
+            "status": "completed", "output": [{
+                "id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}]
+            }]
+        });
+        let messages = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "qwen3.8-flash",
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+        for (model, effort, field, reply) in [
+            (
+                "glm-5.3",
+                ReasoningEffort::High,
+                "/reasoning_effort",
+                chat_reply(),
+            ),
+            (
+                "gpt-6-luna",
+                ReasoningEffort::High,
+                "/reasoning/effort",
+                responses,
+            ),
+            (
+                "qwen3.8-flash",
+                ReasoningEffort::Low,
+                "/output_config/effort",
+                messages,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = ReasoningClient::wrap(go_at(&listener).into_arc(), Some(effort));
+            let server = tokio::spawn(async move { exchange_http(&listener, reply).await });
+            let request = Completion {
+                model: model.into(),
+                ..test_completion()
+            };
+            assert_eq!(client.completion(request).await.unwrap().text(), "ok");
+            let (headers, body) = server.await.unwrap();
+            assert_eq!(body.pointer(field), Some(&json!(effort)), "{model}");
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line.starts_with("x-opencode-session: "))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn opencode_go_routes_chat_and_keeps_its_session_across_turns() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let client = go_at(&listener);
         let server = tokio::spawn(async move {
             let first = exchange_http(&listener, tool_call_reply()).await;
             let second = exchange_http(&listener, chat_reply()).await;
             [first, second]
         });
-        let client = LLMProvider::OpenCode {
-            service: OpenCodeService::Go,
-            base_url: Some(base_url),
-            api_key_env: Some("NITPICKER_TEST_OPENCODE_LOOPBACK_KEY".to_string()),
-        }
-        .client_from_env()
-        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("fixture.txt"), "cobalt").unwrap();
         let answer = crate::AgentBuilder::new("test", "glm-5.3", "system", client.into_arc())
@@ -2505,12 +2552,11 @@ pub(crate) mod tests {
     }
 
     fn tool_definition(name: &str) -> rig_core::completion::ToolDefinition {
-        rig_core::completion::ToolDefinition {
-            name: ToolName::new(name).unwrap(),
-            annotations: Default::default(),
-            description: name.into(),
-            parameters: json!({"type": "object"}),
-        }
+        rig_core::completion::ToolDefinition::new(
+            ToolName::new(name).unwrap(),
+            name,
+            json!({"type": "object"}),
+        )
     }
 
     #[tokio::test]
