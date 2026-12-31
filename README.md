@@ -161,6 +161,10 @@ nitpicker init --global    # creates ~/.nitpicker/config.toml
 nitpicker init --free      # configures free OpenRouter models
 ```
 
+When a remote provider has usable credentials, `init` leaves detected Ollama
+and LM Studio reviewers commented out. Uncomment a local reviewer to use it
+alongside remote models. Local-only setups still work automatically.
+
 Configuration resolution order: `--config <path>` > `./nitpicker.toml` > `~/.nitpicker/config.toml`.
 
 ### Example `nitpicker.toml`

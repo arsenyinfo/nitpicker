@@ -191,6 +191,11 @@ fn prioritize_init_detected(
         .iter()
         .filter(|d| d.missing_key().is_none())
         .collect();
+    // Local discovery does not authenticate the listener. Never fill a spare
+    // reviewer slot with it when a remote provider is usable.
+    if prioritized.iter().any(|d| !d.local_server) {
+        prioritized.retain(|d| !d.local_server);
+    }
     if prefer_openrouter_free {
         prioritized.sort_by_key(|d| if d.name == "openrouter" { 0 } else { 1 });
     }
@@ -272,6 +277,18 @@ mod tests {
         assert!(config.default_fallback());
         assert_eq!(config.aggregator.model, "local-model");
         assert!(!build_init_config(&[&remote], false).default_fallback());
+    }
+
+    #[test]
+    fn init_preserves_local_only_setups() {
+        let mut local = detected_provider("ollama", ProviderType::OpenAi);
+        local.local_server = true;
+        local.api_key_env = Some("OLLAMA_API_KEY");
+        let detected = [local];
+        let prioritized = prioritize_init_detected(&detected, false);
+        let config = build_init_config(&prioritized, false);
+        assert_eq!(config.reviewer[0].name, "ollama");
+        assert_eq!(config.aggregator.model, config.reviewer[0].model);
     }
 
     #[test]

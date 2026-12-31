@@ -200,6 +200,13 @@ fn commands_reject_inapplicable_flags_before_loading_config() {
 #[test]
 fn init_selects_only_usable_credentials_and_ignores_blank_free_keys() {
     let fixture = Fixture::new();
+    let applications = fixture.home.join(".local/share/applications");
+    fs::create_dir_all(&applications).unwrap();
+    fs::write(
+        applications.join("lm-studio.desktop"),
+        "[Desktop Entry]\nName=LM Studio\n",
+    )
+    .unwrap();
     let opencode = fixture.home.join("opencode");
     fs::create_dir(&opencode).unwrap();
     fs::write(
@@ -242,11 +249,12 @@ fn init_selects_only_usable_credentials_and_ignores_blank_free_keys() {
         Some("GOOGLE_AI_API_KEY")
     );
     assert!(!config.default_debate());
-    assert!(config.reviewer.iter().all(|r| !matches!(
-        r.provider,
-        nitpicker_agent::config::ProviderType::OpenCodeGo
-            | nitpicker_agent::config::ProviderType::OpenRouter
-    )));
+    assert!(!config.default_fallback());
+    assert_eq!(config.reviewer.len(), 1);
+    assert!(matches!(
+        config.reviewer[0].provider,
+        nitpicker_agent::config::ProviderType::Gemini
+    ));
 }
 
 #[test]

@@ -434,7 +434,8 @@ Config hierarchy (first wins):
 An explicit `opencode-go` entry in OpenCode's `auth.json` is a setup hint only when the
 env key is absent. `init` never copies that key or selects pay-as-you-go Console.
 `Detected::missing_key` excludes missing or blank remote keys before reviewer selection,
-`--free` preference and debate/fallback counts. Setup hints and excess providers use
+`--free` preference and debate/fallback counts. `prioritize_init_detected` selects
+local servers only when no usable remote provider exists. Setup hints and excess providers use
 the same TOML serialization as active reviewers, with every physical line commented.
 
 Reviewers automatically load project context from `CLAUDE.md` or `AGENTS.md` if present in the repo root.
