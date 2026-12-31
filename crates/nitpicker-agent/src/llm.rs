@@ -585,7 +585,7 @@ impl<C: LLMClient> RetryingLLM<C> {
                 Ok(response) => {
                     if response.is_empty() {
                         span.record("otel.status_code", "ERROR");
-                        span.record("error.type", "empty_response");
+                        span.record("error.type", ProviderFailureClass::EmptyResponse.as_str());
                         let diagnosis = empty_response_diagnosis(&response);
                         if attempt >= MAX_COMPLETION_ATTEMPTS {
                             eyre::bail!(
@@ -849,15 +849,20 @@ impl LLMClientDyn for AlloyClient {
 }
 
 #[derive(Debug)]
-struct ToolProtocolError(String);
+enum ReplyError {
+    Empty(String),
+    ToolMismatch(String),
+}
 
-impl std::fmt::Display for ToolProtocolError {
+impl std::fmt::Display for ReplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Empty(reason) | Self::ToolMismatch(reason) => f.write_str(reason),
+        }
     }
 }
 
-impl std::error::Error for ToolProtocolError {}
+impl std::error::Error for ReplyError {}
 
 fn tool_protocol_error(
     choice: Option<&ToolChoice>,
@@ -1103,7 +1108,9 @@ fn retry_policy_for(class: ProviderFailureClass) -> RetryPolicy {
             base_backoff_ms: RATE_LIMIT_BASE_BACKOFF_MS,
             max_backoff_ms: RATE_LIMIT_MAX_BACKOFF_MS,
         },
-        ProviderFailureClass::Server | ProviderFailureClass::Unknown => RetryPolicy {
+        ProviderFailureClass::Server
+        | ProviderFailureClass::EmptyResponse
+        | ProviderFailureClass::Unknown => RetryPolicy {
             retry: true,
             max_attempts: MAX_COMPLETION_ATTEMPTS,
             base_backoff_ms: BASE_BACKOFF_MS,
@@ -1174,6 +1181,7 @@ enum ProviderFailureClass {
     Transport,
     ContextLength,
     NonRetryableClient,
+    EmptyResponse,
     Unknown,
 }
 
@@ -1191,6 +1199,7 @@ impl ProviderFailureClass {
             Self::Transport => "transport",
             Self::ContextLength => "context_length",
             Self::NonRetryableClient => "non_retryable_client",
+            Self::EmptyResponse => "empty_response",
             Self::Unknown => "unknown",
         }
     }
@@ -1355,6 +1364,12 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 }
 
 fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
+    if let Some(reply) = err.downcast_ref::<ReplyError>() {
+        return match reply {
+            ReplyError::Empty(_) => ProviderFailureClass::EmptyResponse,
+            ReplyError::ToolMismatch(_) => ProviderFailureClass::NonRetryableClient,
+        };
+    }
     let provider_error = err
         .chain()
         .find_map(|source| source.downcast_ref::<ProviderError>());
@@ -1367,9 +1382,7 @@ fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
             false => ProviderFailureClass::NonRetryableClient,
         };
     }
-    if err.is::<ToolProtocolError>()
-        || matches!(provider_error, Some(ProviderError::UnsupportedOption(_)))
-    {
+    if matches!(provider_error, Some(ProviderError::UnsupportedOption(_))) {
         return ProviderFailureClass::NonRetryableClient;
     }
     let Some(facts) = ProviderErrorFacts::from_report(err) else {
@@ -1782,11 +1795,11 @@ impl LLMClient for OpenCodeClient {
             // A missing reply can recover on retry, unlike a conflicting tool or text.
             if response.is_empty() {
                 let diagnosis = empty_response_diagnosis(&response);
-                eyre::bail!(rig_core::error::ResponseFault::Missing.because(format!(
+                eyre::bail!(ReplyError::Empty(format!(
                     "{reference} returned an empty response: {diagnosis}"
                 )));
             }
-            eyre::bail!(ToolProtocolError(format!("{reference} {reason}")));
+            eyre::bail!(ReplyError::ToolMismatch(format!("{reference} {reason}")));
         }
         Ok(response)
     }
@@ -2494,12 +2507,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn standalone_go_retries_keep_a_session_only_for_that_completion() {
+        let capture = crate::telemetry::capture::SpanCapture::default();
+        let _active = capture.activate();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = go_at(&listener).with_retry().into_arc();
         let server = tokio::spawn(async move {
             let failed = exchange_status(&listener, "503 Unavailable", json!({})).await;
             let mut empty = chat_reply();
-            empty["choices"][0]["message"]["content"] = json!("");
+            empty["choices"][0]["message"]["content"] = json!("<think>private-deliberation");
             let empty = exchange_http(&listener, empty).await;
             let retried = exchange_http(&listener, tool_call_reply()).await;
             let next = exchange_http(&listener, tool_call_reply()).await;
@@ -2520,6 +2535,11 @@ pub(crate) mod tests {
         let [failed, empty, retried, next] = server.await.unwrap();
         assert_eq!([failed, empty], [retried; 2]);
         assert_ne!(retried, next);
+        let attempts = capture.named("llm.attempt");
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(attempts[1].field("error.type"), Some("empty_response"));
+        assert_eq!(attempts[1].field("otel.status_code"), Some("ERROR"));
+        capture.assert_no_secret("private-deliberation");
     }
 
     #[tokio::test]
@@ -2556,7 +2576,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
             let err = response.unwrap_err();
-            assert!(err.is::<ToolProtocolError>());
+            assert!(matches!(
+                err.downcast_ref::<ReplyError>(),
+                Some(ReplyError::ToolMismatch(_))
+            ));
             assert!(is_non_retryable_client_error(&err));
         }
     }
