@@ -1,9 +1,7 @@
 use crate::tools::floor_char_boundary;
 use eyre::{Result, WrapErr};
 use rig_core::ProviderError;
-use rig_core::completion::message::ToolCall;
-use rig_core::completion::message::ToolChoice;
-use rig_core::completion::message::{AssistantMessage, Origin};
+use rig_core::completion::message::{AssistantMessage, Origin, ToolCall, ToolChoice, ToolName};
 use rig_core::completion::{AssistantContent, CompletionRequest, Message};
 use rig_core::providers::{anthropic, gemini, openai};
 use rig_reqwest::ReqwestClient;
@@ -262,19 +260,21 @@ impl CompletionResponse {
         )
     }
 
+    fn is_empty(&self) -> bool {
+        self.tool_call_refs().next().is_none() && self.text().is_empty()
+    }
+
+    fn tool_call_refs(&self) -> impl Iterator<Item = &ToolCall> {
+        let content = match self.finish_reason {
+            FinishReason::ToolUse => self.choice.as_slice(),
+            _ => &[],
+        };
+        content.iter().filter_map(AssistantContent::as_tool_call)
+    }
+
     pub fn tool_calls(&self) -> Option<Vec<ToolCall>> {
-        if self.finish_reason != FinishReason::ToolUse {
-            return None;
-        }
-        let calls = self
-            .choice
-            .iter()
-            .filter_map(|content| match content {
-                AssistantContent::ToolCall(call) => Some(call.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if calls.is_empty() { None } else { Some(calls) }
+        let calls = self.tool_call_refs().cloned().collect::<Vec<_>>();
+        (!calls.is_empty()).then_some(calls)
     }
 
     pub fn text(&self) -> String {
@@ -583,7 +583,7 @@ impl<C: LLMClient> RetryingLLM<C> {
                 .await
             {
                 Ok(response) => {
-                    if response.text().is_empty() && response.tool_calls().is_none() {
+                    if response.is_empty() {
                         span.record("otel.status_code", "ERROR");
                         span.record("error.type", "empty_response");
                         let diagnosis = empty_response_diagnosis(&response);
@@ -848,41 +848,47 @@ impl LLMClientDyn for AlloyClient {
     }
 }
 
-fn requires_tool_call(tool_choice: &Option<ToolChoice>) -> bool {
-    matches!(
-        tool_choice.as_ref(),
-        Some(ToolChoice::Required | ToolChoice::Specific { .. })
-    )
+#[derive(Debug)]
+struct ToolProtocolError(String);
+
+impl std::fmt::Display for ToolProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-fn tool_protocol_error(completion: &Completion, response: &CompletionResponse) -> Option<String> {
-    let calls = response.tool_calls();
+impl std::error::Error for ToolProtocolError {}
+
+fn tool_protocol_error(
+    choice: Option<&ToolChoice>,
+    declared: impl Fn(&ToolName) -> bool,
+    response: &CompletionResponse,
+) -> Option<String> {
     if response.finish_reason == FinishReason::ToolUse {
-        if matches!(completion.tool_choice, Some(ToolChoice::None)) {
+        if matches!(choice, Some(ToolChoice::None)) {
             return Some("called a tool on a text-only turn".to_string());
         }
-        let Some(calls) = calls.as_ref() else {
+        let mut calls = response.tool_call_refs().peekable();
+        if calls.peek().is_none() {
             return Some("reported tool use without returning a tool call".to_string());
-        };
-        if let Some(call) = calls.iter().find(|call| {
-            !completion
-                .tools
-                .iter()
-                .any(|tool| tool.name == call.function.name)
-        }) {
-            return Some(format!("called undeclared tool '{}'", call.function.name));
         }
-        if let Some(ToolChoice::Specific { function_names }) = &completion.tool_choice
-            && let Some(call) = calls
-                .iter()
-                .find(|call| !function_names.contains(&call.function.name))
-        {
-            return Some(format!(
-                "called tool '{}' instead of the specifically requested tool",
-                call.function.name
-            ));
+        for call in calls {
+            let name = &call.function.name;
+            if !declared(name) {
+                return Some(format!("called undeclared tool '{name}'"));
+            }
+            if let Some(ToolChoice::Specific { function_names }) = choice
+                && !function_names.contains(name)
+            {
+                return Some(format!(
+                    "called tool '{name}' instead of the specifically requested tool"
+                ));
+            }
         }
-    } else if requires_tool_call(&completion.tool_choice) {
+    } else if matches!(
+        choice,
+        Some(ToolChoice::Required | ToolChoice::Specific { .. })
+    ) {
         return Some("returned text instead of the required tool call".to_string());
     }
     None
@@ -930,8 +936,12 @@ async fn complete_from_slots(
                         "model route '{}' reached its output token limit after {} tokens",
                         slot.model, response.usage.output_tokens
                     )),
-                    _ => tool_protocol_error(&completion, &response)
-                        .map(|reason| format!("model route '{}': {reason}", slot.model)),
+                    _ => tool_protocol_error(
+                        completion.tool_choice.as_ref(),
+                        |name| completion.tools.iter().any(|tool| &tool.name == name),
+                        &response,
+                    )
+                    .map(|reason| format!("model route '{}': {reason}", slot.model)),
                 };
                 if let Some(message) = protocol_error {
                     (eyre::eyre!(message), false)
@@ -1357,7 +1367,9 @@ fn classify_provider_failure(err: &eyre::Report) -> ProviderFailureClass {
             false => ProviderFailureClass::NonRetryableClient,
         };
     }
-    if matches!(provider_error, Some(ProviderError::UnsupportedOption(_))) {
+    if err.is::<ToolProtocolError>()
+        || matches!(provider_error, Some(ProviderError::UnsupportedOption(_)))
+    {
         return ProviderFailureClass::NonRetryableClient;
     }
     let Some(facts) = ProviderErrorFacts::from_report(err) else {
@@ -1716,11 +1728,22 @@ impl LLMClient for OpenCodeClient {
             options = options.base_url(url);
         }
         let mut request = CompletionRequest::from(completion);
+        let mut constraint = None;
         let model = match self.service {
             OpenCodeService::Console => {
                 Catalog::builtin().connect_with(reference.as_str(), options)?
             }
             OpenCodeService::Go => {
+                // Standalone clients have no agent or fallback loop to enforce
+                // the caller's choice once the wire constraint is relaxed.
+                constraint = request.tool_choice.clone().map(|choice| {
+                    let names = request
+                        .tools
+                        .iter()
+                        .map(|t| t.name.clone())
+                        .collect::<Vec<_>>();
+                    (choice, names)
+                });
                 crate::opencode::adapt_go_tools(&model_name, &mut request);
                 let session = OPENCODE_SESSION
                     .try_with(String::clone)
@@ -1745,7 +1768,27 @@ impl LLMClient for OpenCodeClient {
             .await
             .map_err(eyre::Report::new)
             .wrap_err_with(|| format!("{provider} completion failed for model '{model_name}'"))?;
-        Ok(CompletionResponse::from_rig(response, model_name))
+        use rig_core::completion::FinishReason as RigFinish;
+        let truncated = matches!(
+            response.finish_reason(),
+            Some(RigFinish::Length | RigFinish::ContentFilter)
+        );
+        let response = CompletionResponse::from_rig(response, model_name);
+        if !truncated
+            && let Some((choice, names)) = constraint
+            && let Some(reason) =
+                tool_protocol_error(Some(&choice), |name| names.contains(name), &response)
+        {
+            // A missing reply can recover on retry, unlike a conflicting tool or text.
+            if response.is_empty() {
+                let diagnosis = empty_response_diagnosis(&response);
+                eyre::bail!(rig_core::error::ResponseFault::Missing.because(format!(
+                    "{reference} returned an empty response: {diagnosis}"
+                )));
+            }
+            eyre::bail!(ToolProtocolError(format!("{reference} {reason}")));
+        }
+        Ok(response)
     }
 }
 
@@ -2006,7 +2049,7 @@ pub(crate) mod tests {
     use super::*;
     use rig_core::ProviderError as CompletionError;
     use rig_core::completion::Usage;
-    use rig_core::message::{CallId, ToolName};
+    use rig_core::message::CallId;
     use serde_json::json;
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2455,22 +2498,67 @@ pub(crate) mod tests {
         let client = go_at(&listener).with_retry().into_arc();
         let server = tokio::spawn(async move {
             let failed = exchange_status(&listener, "503 Unavailable", json!({})).await;
-            let retried = exchange_http(&listener, chat_reply()).await;
-            let next = exchange_http(&listener, chat_reply()).await;
-            [failed, retried, next].map(|(headers, _)| go_session(&headers))
+            let mut empty = chat_reply();
+            empty["choices"][0]["message"]["content"] = json!("");
+            let empty = exchange_http(&listener, empty).await;
+            let retried = exchange_http(&listener, tool_call_reply()).await;
+            let next = exchange_http(&listener, tool_call_reply()).await;
+            [failed, empty, retried, next].map(|(headers, _)| go_session(&headers))
         });
         for _ in 0..2 {
-            client
+            let response = client
                 .completion(Completion {
                     model: "glm-5.3".into(),
+                    tools: vec![tool_definition("read_file")],
+                    tool_choice: Some(ToolChoice::Required),
                     ..test_completion()
                 })
                 .await
                 .unwrap();
+            assert_eq!(response.finish_reason, FinishReason::ToolUse);
         }
-        let [failed, retried, next] = server.await.unwrap();
-        assert_eq!(failed, retried);
+        let [failed, empty, retried, next] = server.await.unwrap();
+        assert_eq!([failed, empty], [retried; 2]);
         assert_ne!(retried, next);
+    }
+
+    #[tokio::test]
+    async fn go_enforces_tool_constraints_without_fallback() {
+        let specific = |name| ToolChoice::Specific {
+            function_names: vec![ToolName::new(name).unwrap()],
+        };
+        let mut mixed = tool_call_reply();
+        let calls = mixed["choices"][0]["message"]["tool_calls"]
+            .as_array_mut()
+            .unwrap();
+        calls.push(json!({
+            "id": "call_2", "type": "function",
+            "function": {"name": "undeclared", "arguments": "{}"}
+        }));
+        for (choice, reply) in [
+            (specific("read_file"), chat_reply()),
+            (specific("grep"), tool_call_reply()),
+            (ToolChoice::Required, chat_reply()),
+            (ToolChoice::None, tool_call_reply()),
+            (ToolChoice::Auto, mixed),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = go_at(&listener).with_retry().into_arc();
+            let request = Completion {
+                model: "glm-5.3".into(),
+                tools: vec![tool_definition("read_file"), tool_definition("grep")],
+                tool_choice: Some(choice),
+                ..test_completion()
+            };
+            let (response, _) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(client.completion(request), exchange_http(&listener, reply))
+            })
+            .await
+            .unwrap();
+            let err = response.unwrap_err();
+            assert!(err.is::<ToolProtocolError>());
+            assert!(is_non_retryable_client_error(&err));
+        }
     }
 
     #[tokio::test]

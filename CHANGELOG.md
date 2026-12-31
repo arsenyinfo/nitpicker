@@ -15,8 +15,9 @@ Notable user-visible changes are recorded here. The format follows
 
 ### Changed
 
-- Go requests use the model's supported tool choices. With `--fallback`, exhausting
-  a Go allowance skips other paid models sharing the same credential source and gateway.
+- Go requests use the model's supported tool choices. The client enforces explicit
+  choices locally, including for standalone calls. With `--fallback`, exhausting a
+  Go allowance skips other paid models sharing the same credential source and gateway.
 - Rig 0.48.0-rc.5 adds support for `reasoning` on OpenCode Console and Go models with
   listed effort levels. Custom `nitpicker-agent` tools can use `ToolDefinition::new`
   to supply defaults for Rig's new `strict` and `provenance` fields.

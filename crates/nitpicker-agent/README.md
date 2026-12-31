@@ -50,6 +50,9 @@ See `examples/file_agent.rs` for a runnable version.
 - **Clients:** `client_from_env(LLMProvider::…)` for Anthropic / OpenAI / Gemini / OpenRouter / OpenCode
   via env-var API keys, or build any `Arc<dyn LLMClientDyn>` yourself. Config-file-driven
   construction is available via the `config` and `provider` modules.
+- **OpenCode Go:** use `LLMProvider::OpenCode` with `service: OpenCodeService::Go`
+  and set `OPENCODE_API_KEY`. Standalone completions enforce explicit tool choices
+  even on models that only support automatic selection.
 - **Prompt-cache breakpoints (OpenRouter):** `Completion::cache_breakpoints` /
   `AgentBuilder::cache_breakpoints` take `CacheBreakpoints::{None, System, SystemAndLast}` and
   write `cache_control` onto the system message and/or the last message's last text block.
