@@ -215,13 +215,10 @@ impl Tool for ReadFileTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: ToolName::new("read_file").unwrap(),
-            annotations: Default::default(),
-            description:
-                "Read a text file inside the workspace and return numbered lines. Use this after glob or grep to inspect specific files; prefer start_line/end_line for focused reads."
-                    .to_string(),
-            parameters: json!({
+        ToolDefinition::new(
+            ToolName::new("read_file").unwrap(),
+            "Read a text file inside the workspace and return numbered lines. Use this after glob or grep to inspect specific files; prefer start_line/end_line for focused reads.",
+            json!({
                 "type": "object",
                 "properties": {
                     "path": {
@@ -242,7 +239,7 @@ impl Tool for ReadFileTool {
                 "required": ["path"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(
@@ -323,13 +320,10 @@ impl Tool for GlobTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: ToolName::new("glob").unwrap(),
-            annotations: Default::default(),
-            description:
-                "Find workspace-relative file paths by glob pattern. Use this when you know the file name or extension pattern but not the exact path; returns at most 200 matches."
-                    .to_string(),
-            parameters: json!({
+        ToolDefinition::new(
+            ToolName::new("glob").unwrap(),
+            "Find workspace-relative file paths by glob pattern. Use this when you know the file name or extension pattern but not the exact path; returns at most 200 matches.",
+            json!({
                 "type": "object",
                 "properties": {
                     "pattern": {
@@ -340,7 +334,7 @@ impl Tool for GlobTool {
                 "required": ["pattern"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(
@@ -393,12 +387,10 @@ impl Tool for GrepTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: ToolName::new("grep").unwrap(),
-            annotations: Default::default(),
-            description: "Search text files for a regex and return path:line:content matches. Use this to locate relevant code before calling read_file; optionally limit by path or file_glob, and expect at most 100 matches."
-                .to_string(),
-            parameters: json!({
+        ToolDefinition::new(
+            ToolName::new("grep").unwrap(),
+            "Search text files for a regex and return path:line:content matches. Use this to locate relevant code before calling read_file; optionally limit by path or file_glob, and expect at most 100 matches.",
+            json!({
                 "type": "object",
                 "properties": {
                     "pattern": {
@@ -417,7 +409,7 @@ impl Tool for GrepTool {
                 "required": ["pattern"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(
@@ -651,12 +643,10 @@ impl Tool for GitTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: ToolName::new("git").unwrap(),
-            annotations: Default::default(),
-            description: "Run an allowlisted read-only git command for review context: diff, log, show, blame, status, rev-parse, shortlog, ls-files, for-each-ref, show-ref. To list or query branches/tags use for-each-ref (e.g. `for-each-ref --contains <sha> refs/heads/`), not branch/tag. Use this for repository history or patch context, not for general file search. Arguments are split on whitespace and passed straight to git: there is no shell, so pipes, redirects, `&&`, and command substitution do not work."
-                .to_string(),
-            parameters: json!({
+        ToolDefinition::new(
+            ToolName::new("git").unwrap(),
+            "Run an allowlisted read-only git command for review context: diff, log, show, blame, status, rev-parse, shortlog, ls-files, for-each-ref, show-ref. To list or query branches/tags use for-each-ref (e.g. `for-each-ref --contains <sha> refs/heads/`), not branch/tag. Use this for repository history or patch context, not for general file search. Arguments are split on whitespace and passed straight to git: there is no shell, so pipes, redirects, `&&`, and command substitution do not work.",
+            json!({
                 "type": "object",
                 "properties": {
                     "command": {
@@ -667,7 +657,7 @@ impl Tool for GitTool {
                 "required": ["command"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(

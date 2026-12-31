@@ -111,16 +111,14 @@ impl Tool for SubmitVerdictTool {
     }
 
     fn definition(&self) -> rig_core::completion::ToolDefinition {
-        rig_core::completion::ToolDefinition {
-            name: rig_core::message::ToolName::new("submit_verdict").unwrap(),
-            annotations: Default::default(),
-            description: "Submit your final position for this round. \
+        rig_core::completion::ToolDefinition::new(
+            rig_core::message::ToolName::new("submit_verdict").unwrap(),
+            "Submit your final position for this round. \
                 Set agree=true only when the opponent's latest position can be forwarded \
                 unchanged. A caveat already accounted for in that position can be forwarded as-is. \
                 If a correction, a new caveat, or resolution of a blocker is needed, set agree=false. \
-                An agreeing verdict is the forwardable position itself, not an audit narrative."
-                .to_string(),
-            parameters: json!({
+                An agreeing verdict is the forwardable position itself, not an audit narrative.",
+            json!({
                 "type": "object",
                 "properties": {
                     "verdict": {
@@ -135,7 +133,7 @@ impl Tool for SubmitVerdictTool {
                 "required": ["verdict", "agree"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(

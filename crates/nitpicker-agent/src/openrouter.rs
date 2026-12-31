@@ -259,11 +259,10 @@ async fn try_fetch_models(
 }
 
 fn smoke_test_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: ToolName::new("smoke_test_tool").unwrap(),
-        annotations: Default::default(),
-        description: "Sanity-check tool used to verify model tool calling.".to_string(),
-        parameters: json!({
+    ToolDefinition::new(
+        ToolName::new("smoke_test_tool").unwrap(),
+        "Sanity-check tool used to verify model tool calling.",
+        json!({
             "type": "object",
             "properties": {
                 "ok": {
@@ -274,7 +273,7 @@ fn smoke_test_tool() -> ToolDefinition {
             "required": ["ok"],
             "additionalProperties": false
         }),
-    }
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

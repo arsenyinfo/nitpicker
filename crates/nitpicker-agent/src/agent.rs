@@ -332,13 +332,10 @@ impl Tool for FinishTool {
     }
 
     fn definition(&self) -> rig_core::completion::ToolDefinition {
-        rig_core::completion::ToolDefinition {
-            name: ToolName::new("finish").unwrap(),
-            annotations: Default::default(),
-            description:
-                "Finish the assigned subtask and return the final result to the parent agent."
-                    .to_string(),
-            parameters: json!({
+        rig_core::completion::ToolDefinition::new(
+            ToolName::new("finish").unwrap(),
+            "Finish the assigned subtask and return the final result to the parent agent.",
+            json!({
                 "type": "object",
                 "properties": {
                     "result": {
@@ -349,7 +346,7 @@ impl Tool for FinishTool {
                 "required": ["result"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(
@@ -872,11 +869,9 @@ impl Tool for SpawnSubagentTool {
     }
 
     fn definition(&self) -> rig_core::completion::ToolDefinition {
-        rig_core::completion::ToolDefinition {
-            name: ToolName::new("spawn_subagent").unwrap(),
-            annotations: Default::default(),
-            description:
-                "Delegate a complex multi-step investigation to a subagent. Only use when the task requires several tool calls (e.g. tracing logic across multiple files). Do NOT use for single file reads or simple lookups — call those tools directly instead.
+        rig_core::completion::ToolDefinition::new(
+            ToolName::new("spawn_subagent").unwrap(),
+            "Delegate a complex multi-step investigation to a subagent. Only use when the task requires several tool calls (e.g. tracing logic across multiple files). Do NOT use for single file reads or simple lookups — call those tools directly instead.
 
                 Example of correct usage:
                 - Trace the usage of X across the codebase to gather evidence about how it's used in different contexts, report the findings that are relevant to performance.
@@ -886,8 +881,8 @@ impl Tool for SpawnSubagentTool {
                 Example of incorrect usage:
                 - Read file X at lines 100-150 to check if function Y is called (too simple, should call file-reading tool directly).
                 - Find all the usages of function Y across the codebase (use grep instead);
-                - Review all the changes from the security, performance, and correctness perspective (too complex and underspecified, should break down into multiple sub-tasks).".to_string(),
-            parameters: json!({
+                - Review all the changes from the security, performance, and correctness perspective (too complex and underspecified, should break down into multiple sub-tasks).",
+            json!({
                 "type": "object",
                 "properties": {
                     "task": {
@@ -898,7 +893,7 @@ impl Tool for SpawnSubagentTool {
                 "required": ["task"],
                 "additionalProperties": false
             }),
-        }
+        )
     }
 
     fn call(

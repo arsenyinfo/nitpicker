@@ -679,15 +679,14 @@ mod tests {
     #[test]
     fn prompt_cache_key_tracks_the_stable_prefix_not_the_conversation_tail() {
         let first = Completion {
-            tools: vec![rig_core::completion::ToolDefinition {
-                name: ToolName::new("read_file").unwrap(),
-                annotations: Default::default(),
-                description: "Read a file".to_string(),
-                parameters: json!({
+            tools: vec![rig_core::completion::ToolDefinition::new(
+                ToolName::new("read_file").unwrap(),
+                "Read a file",
+                json!({
                     "type": "object",
                     "properties": { "path": { "type": "string" } }
                 }),
-            }],
+            )],
             ..completion()
         };
         let mut later_turn = first.clone();
