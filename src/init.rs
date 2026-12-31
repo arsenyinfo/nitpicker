@@ -272,11 +272,13 @@ mod tests {
         let reviewers = pick_reviewers(&[&remote, &duplicate], 2, false);
         assert_eq!(reviewers.len(), 1);
         assert_eq!(reviewers[0].model, "remote-model");
-        let config = build_init_config(&[&local, &remote], false);
+        let detected = [local, remote];
+        let config = build_init_config(&prioritize_init_detected(&detected, false), false);
         assert!(!config.default_debate());
-        assert!(config.default_fallback());
-        assert_eq!(config.aggregator.model, "local-model");
-        assert!(!build_init_config(&[&remote], false).default_fallback());
+        assert!(!config.default_fallback());
+        assert_eq!(config.aggregator.model, "remote-model");
+        assert_eq!(config.reviewer.len(), 1);
+        assert_eq!(config.reviewer[0].model, "remote-model");
     }
 
     #[test]
