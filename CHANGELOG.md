@@ -6,6 +6,10 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-31
+
+`nitpicker-agent` 0.9.0
+
 ### Added
 
 - `nitpicker init` detects OpenCode Go via its usage endpoint. Pay-as-you-go Console
@@ -26,6 +30,8 @@ Notable user-visible changes are recorded here. The format follows
 
 ### Fixed
 
+- `cargo install --locked` uses `serde` 1.0.230 and `pin-project-lite` 0.2.19
+  to avoid the yanked versions in the previous lockfile.
 - Standalone OpenCode Go calls, including synthesis and `reflect`, keep their session ID
   across retries and fallback attempts.
 - `init` excludes providers missing a required key from active routes, treats blank keys
@@ -49,6 +55,11 @@ Notable user-visible changes are recorded here. The format follows
   text, so `reflect` shows why they failed.
 - `nitpicker-agent`: usage includes the replies rejected on the way to a successful compaction, so
   reported tokens can be slightly higher.
+
+### Security
+
+- Updated `serde_json` to 1.0.158 in `Cargo.lock` for RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 
 ## [0.12.0] - 2026-12-18
 

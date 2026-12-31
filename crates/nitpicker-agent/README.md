@@ -67,7 +67,7 @@ See `examples/file_agent.rs` for a runnable version.
 
 ## Breaking changes
 
-**Unreleased**
+**0.9.0**
 - The public message and tool types use `rig-core = "=0.48.0-rc.5"`. For custom tools,
   use `ToolDefinition::new(name, description, parameters)` to keep the provider defaults
   for strictness and omit host-only provenance.
