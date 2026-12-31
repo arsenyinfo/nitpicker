@@ -30,7 +30,9 @@ Notable user-visible changes are recorded here. The format follows
   across retries and fallback attempts.
 - `init` excludes providers missing a required key from active routes, treats blank keys
   as unset, and keeps multiline model names inside commented examples. With usable
-  remote credentials, detected local reviewers stay commented out.
+  remote credentials, detected local reviewers stay commented out. Only selected
+  reviewers affect the debate default, so OpenRouter free reviews stay parallel
+  even when Go is also available.
 - `nitpicker pr` compares against the PR's own base commit instead of the repository's default
   branch, so stacked and release-branch PRs are no longer reviewed together with their parent's
   commits. The commit is fetched from the PR's repository when it is not local; if that fails, the

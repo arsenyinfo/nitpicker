@@ -165,6 +165,10 @@ When a remote provider has usable credentials, `init` leaves detected Ollama
 and LM Studio reviewers commented out. Uncomment a local reviewer to use it
 alongside remote models. Local-only setups still work automatically.
 
+`init` enables debate when it selects two distinct remote providers. With a
+usable OpenRouter key, `init --free` selects two free routes and enables
+fallback, keeping reviews parallel even if Go is also available.
+
 Configuration resolution order: `--config <path>` > `./nitpicker.toml` > `~/.nitpicker/config.toml`.
 
 ### Example `nitpicker.toml`

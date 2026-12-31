@@ -93,9 +93,6 @@ fn build_init_config(
     detected: &[&detect::Detected],
     prefer_openrouter_free: bool,
 ) -> config::Config {
-    let non_local_count = detected.iter().filter(|d| !d.local_server).count();
-    let debate = non_local_count >= 2;
-
     // aggregator: highest priority (list is already sorted)
     let agg = detected[0];
     let aggregator = config::AggregatorConfig {
@@ -110,15 +107,11 @@ fn build_init_config(
         reasoning: None,
     };
 
-    // Fallback needs a second route even when debate is disabled. OpenRouter free selection can
-    // produce two distinct model routes from its one detected credential.
-    let reviewer_slots = if detected.len() >= 2 || prefer_openrouter_free {
-        2
-    } else {
-        1
-    };
-    let reviewers = pick_reviewers(detected, reviewer_slots, prefer_openrouter_free);
+    // Two free routes enable fallback, but still use a single provider.
+    let reviewers = pick_reviewers(detected, 2, prefer_openrouter_free);
     let fallback = reviewers.len() >= 2;
+    let debate = matches!(reviewers.as_slice(), [a, b]
+        if !a.local_server && !b.local_server && a.name != b.name);
 
     config::Config {
         defaults: Some(config::DefaultsConfig {
@@ -131,40 +124,36 @@ fn build_init_config(
             presets: None,
         }),
         aggregator,
-        reviewer: reviewers,
+        reviewer: reviewers
+            .into_iter()
+            .map(|d| make_reviewer(d, prefer_openrouter_free))
+            .collect(),
         presets: None,
     }
 }
 
-fn pick_reviewers(
-    detected: &[&detect::Detected],
+fn pick_reviewers<'a>(
+    detected: &[&'a detect::Detected],
     count: usize,
     prefer_openrouter_free: bool,
-) -> Vec<config::ReviewerConfig> {
+) -> Vec<&'a detect::Detected> {
     if prefer_openrouter_free {
         return detected
             .first()
+            .copied()
             .into_iter()
             .cycle()
             .take(count)
-            .map(|d| make_reviewer(d, prefer_openrouter_free))
             .collect();
     }
 
-    let mut result = Vec::new();
-    let mut seen_names: std::collections::HashSet<&str> = Default::default();
-
-    // first pass: diverse provider names
-    for d in detected {
-        if result.len() >= count {
-            break;
-        }
-        if seen_names.insert(d.name) {
-            result.push(make_reviewer(d, prefer_openrouter_free));
-        }
-    }
-
-    result
+    let mut seen_names = std::collections::HashSet::new();
+    detected
+        .iter()
+        .copied()
+        .filter(|d| seen_names.insert(d.name))
+        .take(count)
+        .collect()
 }
 
 fn make_reviewer(d: &detect::Detected, prefer_openrouter_free: bool) -> config::ReviewerConfig {
@@ -263,7 +252,7 @@ mod tests {
         duplicate.model = "ignored-duplicate".into();
         for count in [1, 2] {
             let reviewers = pick_reviewers(&[&local, &remote, &duplicate], count, false);
-            let names: Vec<_> = reviewers.iter().map(|r| r.name.as_str()).collect();
+            let names: Vec<_> = reviewers.iter().map(|r| r.name).collect();
             assert_eq!(names, ["local", "remote"][..count]);
             if reviewers.len() == 2 {
                 assert_eq!(reviewers[1].model, "remote-model");
@@ -291,6 +280,30 @@ mod tests {
         let config = build_init_config(&prioritized, false);
         assert_eq!(config.reviewer[0].name, "ollama");
         assert_eq!(config.aggregator.model, config.reviewer[0].model);
+    }
+
+    #[test]
+    fn init_debate_depends_on_selected_providers() {
+        let detected = [
+            detected_provider("openrouter", ProviderType::OpenRouter),
+            detected_provider("opencode-go", ProviderType::OpenCodeGo),
+        ];
+        let build = |free| build_init_config(&prioritize_init_detected(&detected, free), free);
+        let normal = build(false);
+        assert!(normal.default_debate());
+        assert!(normal.default_fallback());
+        assert!(matches!(
+            normal.reviewer[1].provider,
+            ProviderType::OpenCodeGo
+        ));
+        let free = build(true);
+        assert!(!free.default_debate());
+        assert!(free.default_fallback());
+        assert!(
+            free.reviewer
+                .iter()
+                .all(|r| matches!(r.provider, ProviderType::OpenRouter))
+        );
     }
 
     #[test]
@@ -322,6 +335,7 @@ mod tests {
         // free selection yields two distinct routes from OpenRouter's one credential
         let single = build_init_config(&[&detected[1]], true);
         assert_eq!(single.reviewer.len(), 2);
+        assert!(!single.default_debate());
         assert!(single.default_fallback());
     }
 
