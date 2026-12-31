@@ -280,7 +280,9 @@ restricted to the OpenCode client.
 
 With `OPENCODE_API_KEY` set, `nitpicker init` checks the [Go usage endpoint](https://opencode.ai/docs/console/go/#usage)
 and offers `glm-5.3` if the key has a Go subscription. This check uses no model tokens.
-If the check fails, you can configure Go manually. Pay-as-you-go Console requires
+If you only have a saved Go login in OpenCode, `init` shows an export hint. Set
+`OPENCODE_API_KEY` before running `init` to activate Go. If the check fails, you
+can configure Go manually. Pay-as-you-go Console requires
 an explicit `provider = "opencode"`. Go's own **Use balance** setting can still
 charge your workspace for usage beyond the subscription limits.
 

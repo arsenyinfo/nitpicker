@@ -373,7 +373,7 @@ path surfaces after the clone/checkout but still before the first model call.
 - Concurrency: token cache + reqwest client live in one `CodexClient` (the token is supplied per-request, so unlike `AzureAdClient` there's no inner-client rebuild). `current_access` double-checks expiry under the lock so a concurrent subagent wave refreshes once; a 401 forces a single refresh-and-retry gated on the rejected access token (a burst of 401s collapses to one fetch). Wrapped with `.with_retry()` like every client; the 401 path is handled internally since RetryingLLM treats 401 as fatal.
 - The system prompt is sent as a leading `developer` input message, not top-level `instructions`: the backend leaves `instructions` out of the cached prefix, so every turn re-prefilled it (cache hit rate ~35–60% vs ~90%+).
 - Rig's ChatGPT dialect builds and folds the stateless Responses stream, including native encrypted reasoning replay. Nitpicker still owns read-only Codex credential reuse and refresh, requires a preamble, and derives a cache key over the model/system/tools prefix.
-- `init` detection (`detect.rs::detect_codex`) surfaces a logged-in Codex CLI as a commented `auth = "codex"` reviewer (`gpt-6.1-sol`) via `codex::auth_available()` (reuses the same `auth.json` parse, so API-key-mode files don't qualify), gated on no `openai`-named provider already detected.
+- `init` detection (`detect.rs::detect_codex`) surfaces a logged-in Codex CLI as an `auth = "codex"` reviewer (`gpt-6.1-sol`) via `codex::auth_available()` (reuses the same `auth.json` parse, so API-key-mode files don't qualify), gated on no usable `openai`-named provider already detected.
 - Research-only framing in user-facing copy (third-party use of the Codex OAuth client is arguably against OpenAI ToS), mirroring the AG2 gemini path. Tokens are never logged.
 
 ### Tools (`tools.rs`)
@@ -432,6 +432,9 @@ Config hierarchy (first wins):
 `init` checks `OPENCODE_API_KEY` against the fixed Go usage URL with redirects disabled.
 An explicit `opencode-go` entry in OpenCode's `auth.json` is a setup hint only when the
 env key is absent. `init` never copies that key or selects pay-as-you-go Console.
+`Detected::missing_key` excludes missing or blank remote keys before reviewer selection,
+`--free` preference and debate/fallback counts. Setup hints and excess providers use
+the same TOML serialization as active reviewers, with every physical line commented.
 
 Reviewers automatically load project context from `CLAUDE.md` or `AGENTS.md` if present in the repo root.
 

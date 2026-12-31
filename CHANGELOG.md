@@ -25,6 +25,8 @@ Notable user-visible changes are recorded here. The format follows
 
 - Standalone OpenCode Go calls, including synthesis and `reflect`, keep their session ID
   across retries and fallback attempts.
+- `init` excludes providers missing a required key from active routes, treats blank keys
+  as unset, and keeps multiline model names inside commented examples.
 - `nitpicker pr` compares against the PR's own base commit instead of the repository's default
   branch, so stacked and release-branch PRs are no longer reviewed together with their parent's
   commits. The commit is fetched from the PR's repository when it is not local; if that fails, the

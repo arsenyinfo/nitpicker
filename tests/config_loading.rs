@@ -197,6 +197,43 @@ fn commands_reject_inapplicable_flags_before_loading_config() {
 }
 
 #[test]
+fn init_selects_only_usable_credentials_and_ignores_blank_free_keys() {
+    let fixture = Fixture::new();
+    let opencode = fixture.home.join("opencode");
+    fs::create_dir(&opencode).unwrap();
+    fs::write(
+        opencode.join("auth.json"),
+        r#"{
+            "opencode-go": {"type":"api","key":"synthetic-saved-key"},
+            "openrouter": {"type":"api","key":"synthetic-saved-key"}
+        }"#,
+    )
+    .unwrap();
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_nitpicker"))
+        .args(["init", "--free"])
+        .env("XDG_DATA_HOME", &fixture.home)
+        .env("GEMINI_API_KEY", "")
+        .env("GOOGLE_AI_API_KEY", "synthetic-env-key")
+        .env("OPENROUTER_API_KEY", "  ")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let generated = fs::read_to_string(fixture.repo.join("nitpicker.toml")).unwrap();
+    let config: nitpicker_agent::config::Config = toml::from_str(&generated).unwrap();
+    assert_eq!(
+        config.aggregator.api_key_env.as_deref(),
+        Some("GOOGLE_AI_API_KEY")
+    );
+    assert!(!config.default_debate());
+    assert!(config.reviewer.iter().all(|r| !matches!(
+        r.provider,
+        nitpicker_agent::config::ProviderType::OpenCodeGo
+            | nitpicker_agent::config::ProviderType::OpenRouter
+    )));
+}
+
+#[test]
 fn init_uses_the_repo_flag_before_or_after_the_subcommand() {
     let fixture = Fixture::new();
     fs::write(fixture.repo.join("nitpicker.toml"), "existing config").unwrap();

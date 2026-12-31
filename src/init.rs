@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 pub(crate) async fn run_init(path: PathBuf, prefer_free: bool) -> eyre::Result<()> {
     println!("Detecting available providers...\n");
     let detected = detect::detect_all().await;
+    let prioritized = prioritize_init_detected(&detected, prefer_free);
 
-    if detected.is_empty() {
+    if prioritized.is_empty() {
+        print_init_hints(&detected);
         eyre::bail!(
-            "no providers detected — set at least one of: \
+            "no usable providers detected — set at least one of: \
              ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, \
              OPENCODE_API_KEY (Go), OPENROUTER_API_KEY, KIMI_API_KEY, ZAI_API_KEY, MINIMAX_API_KEY, MISTRAL_API_KEY, \
              DATABRICKS_TOKEN (with DATABRICKS_HOST or ~/.databrickscfg)"
@@ -17,7 +19,7 @@ pub(crate) async fn run_init(path: PathBuf, prefer_free: bool) -> eyre::Result<(
     }
 
     println!("Detected providers:");
-    for d in &detected {
+    for d in &prioritized {
         let key_info = match d.api_key_env {
             Some(env) => env.to_string(),
             None => d.auth.unwrap_or("api_key").to_string(),
@@ -25,14 +27,13 @@ pub(crate) async fn run_init(path: PathBuf, prefer_free: bool) -> eyre::Result<(
         println!("  ✓ {} ({}) via {}", d.name, key_info, d.source);
     }
 
-    let use_openrouter_free = should_prefer_openrouter_free(&detected, prefer_free);
+    let use_openrouter_free = prefer_free && prioritized[0].name == "openrouter";
     if prefer_free && !use_openrouter_free {
         println!(
             "\nWarning: `--free` prefers OpenRouter free models, but OPENROUTER_API_KEY is not set; using the normal provider order."
         );
     }
 
-    let prioritized = prioritize_init_detected(&detected, use_openrouter_free);
     let config = build_init_config(&prioritized, use_openrouter_free);
     let mut toml_str = toml::to_string_pretty(&config)
         .map_err(|e| eyre::eyre!("failed to serialize config: {e}"))?;
@@ -51,7 +52,7 @@ pub(crate) async fn run_init(path: PathBuf, prefer_free: bool) -> eyre::Result<(
         toml_str.push_str("\n# Other detected providers — uncomment to add as a reviewer:\n");
         for d in extras {
             toml_str.push('\n');
-            toml_str.push_str(&format_commented_reviewer(d));
+            toml_str.push_str(&format_commented_reviewer(d)?);
             toml_str.push('\n');
         }
     }
@@ -66,32 +67,26 @@ pub(crate) async fn run_init(path: PathBuf, prefer_free: bool) -> eyre::Result<(
     Ok(())
 }
 
-fn format_commented_reviewer(d: &detect::Detected) -> String {
-    let mut lines = vec![
-        "# [[reviewer]]".to_string(),
-        format!("# name = \"{}\"", d.name),
-        format!("# model = \"{}\"", d.model),
-        format!(
-            "# provider = {}",
-            toml::Value::try_from(d.provider).expect("provider serializes as a string")
-        ),
-    ];
-    if let Some(url) = &d.base_url {
-        lines.push(format!("# base_url = \"{url}\""));
-    }
-    if let Some(env) = d.api_key_env {
-        if d.local_server {
-            lines.push(format!(
-                "# api_key_env = \"{env}\"  # set to any non-empty value"
-            ));
-        } else {
-            lines.push(format!("# api_key_env = \"{env}\""));
+fn format_commented_reviewer(d: &detect::Detected) -> Result<String> {
+    // Local servers supply arbitrary model names. TOML can render a value on several
+    // physical lines, each of which must stay inert until explicitly uncommented.
+    let mut comment = String::from("# [[reviewer]]");
+    let mut key_end = None;
+    for line in toml::to_string(&make_reviewer(d, false))?.lines() {
+        comment.push_str("\n# ");
+        comment.push_str(line);
+        // The real key follows the model, which may itself contain a key-looking line.
+        if line.starts_with("api_key_env = ") {
+            key_end = Some(comment.len());
         }
     }
-    if let Some(auth) = d.auth {
-        lines.push(format!("# auth = \"{auth}\""));
+    if d.local_server
+        && d.api_key_env.is_some()
+        && let Some(end) = key_end
+    {
+        comment.insert_str(end, "  # set to any non-empty value");
     }
-    lines.join("\n")
+    Ok(comment)
 }
 
 fn build_init_config(
@@ -188,20 +183,14 @@ fn make_reviewer(d: &detect::Detected, prefer_openrouter_free: bool) -> config::
     }
 }
 
-fn should_prefer_openrouter_free(detected: &[detect::Detected], prefer_free: bool) -> bool {
-    if !prefer_free {
-        return false;
-    }
-
-    let has_openrouter = detected.iter().any(|d| d.name == "openrouter");
-    has_openrouter && std::env::var("OPENROUTER_API_KEY").is_ok()
-}
-
 fn prioritize_init_detected(
     detected: &[detect::Detected],
     prefer_openrouter_free: bool,
 ) -> Vec<&detect::Detected> {
-    let mut prioritized: Vec<&detect::Detected> = detected.iter().collect();
+    let mut prioritized: Vec<_> = detected
+        .iter()
+        .filter(|d| d.missing_key().is_none())
+        .collect();
     if prefer_openrouter_free {
         prioritized.sort_by_key(|d| if d.name == "openrouter" { 0 } else { 1 });
     }
@@ -217,34 +206,16 @@ fn init_model_for_detected(d: &detect::Detected, prefer_openrouter_free: bool) -
 }
 
 fn print_init_hints(detected: &[detect::Detected]) {
-    let unset: Vec<&detect::Detected> = detected
+    let unset: Vec<_> = detected
         .iter()
-        .filter(|d| {
-            !d.local_server
-                && d.api_key_env.is_some_and(|env| {
-                    std::env::var(env)
-                        .ok()
-                        .is_none_or(|key| key.trim().is_empty())
-                })
-        })
+        .filter_map(|d| d.missing_key().map(|env| (env, d.source)))
         .collect();
 
     if !unset.is_empty() {
         println!("\nProviders detected but env vars not yet set:");
-        for d in unset {
-            println!(
-                "  export {}=...  # found via {}",
-                d.api_key_env.unwrap(),
-                d.source
-            );
+        for (env, source) in unset {
+            println!("  export {env}=...  # found via {source}");
         }
-    }
-
-    let has_google_ai_key =
-        std::env::var("GOOGLE_AI_API_KEY").is_ok() && std::env::var("GEMINI_API_KEY").is_err();
-    if has_google_ai_key {
-        println!("\n  Note: found GOOGLE_AI_API_KEY — the gemini client reads GEMINI_API_KEY;");
-        println!("  add `export GEMINI_API_KEY=$GOOGLE_AI_API_KEY` to your shell profile.");
     }
 }
 
@@ -336,6 +307,26 @@ mod tests {
     }
 
     #[test]
+    fn commented_reviewer_keeps_multiline_values_inert_and_round_trips() {
+        let mut provider = detected_provider("local", ProviderType::OpenAi);
+        provider.local_server = true;
+        provider.api_key_env = Some("LOCAL_KEY");
+        provider.model = "first line\napi_key_env = \"EXTRA\"\n# last line".into();
+        provider.base_url = Some("https://example.test/\"quoted\"".into());
+        let comment = format_commented_reviewer(&provider).unwrap();
+        assert!(toml::from_str::<toml::Table>(&comment).unwrap().is_empty());
+        let enabled = comment
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: toml::Table = toml::from_str(&enabled).unwrap();
+        let reviewer = &parsed["reviewer"][0];
+        assert_eq!(reviewer["model"].as_str(), Some(provider.model.as_str()));
+        assert_eq!(reviewer["base_url"].as_str(), provider.base_url.as_deref());
+    }
+
+    #[test]
     fn init_template_and_commented_provider_bytes_are_stable() {
         let mut provider = detected_provider("local", ProviderType::OpenAi);
         provider.local_server = true;
@@ -345,14 +336,14 @@ mod tests {
         let rendered = toml::to_string_pretty(&build_init_config(&[&provider], false)).unwrap();
         assert_eq!(rendered, include_str!("../tests/fixtures/init-config.toml"));
         assert_eq!(
-            format_commented_reviewer(&provider),
+            format_commented_reviewer(&provider).unwrap(),
             include_str!("../tests/fixtures/init-comment.txt").trim_end_matches('\n')
         );
         provider.base_url = None;
         provider.api_key_env = None;
         provider.auth = None;
         assert_eq!(
-            format_commented_reviewer(&provider),
+            format_commented_reviewer(&provider).unwrap(),
             "# [[reviewer]]\n# name = \"local\"\n# model = \"local-model\"\n# provider = \"openai\""
         );
     }

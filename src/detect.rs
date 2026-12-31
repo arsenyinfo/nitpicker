@@ -18,6 +18,17 @@ pub struct Detected {
     pub local_server: bool,
 }
 
+fn nonblank_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.trim().is_empty())
+}
+
+impl Detected {
+    pub fn missing_key(&self) -> Option<&'static str> {
+        self.api_key_env
+            .filter(|env| !self.local_server && nonblank_env(env).is_none())
+    }
+}
+
 struct ProviderDef {
     name: &'static str,
     provider: ProviderType,
@@ -201,14 +212,12 @@ pub async fn detect_all() -> Vec<Detected> {
 
     // env vars for known providers (dedup by provider name)
     for &def in ENV_PROVIDERS {
-        if std::env::var(def.api_key_env).is_ok() && !detected.iter().any(|d| d.name == def.name) {
+        if nonblank_env(def.api_key_env).is_some() && !detected.iter().any(|d| d.name == def.name) {
             detected.push(from_def(def, "env var"));
         }
     }
 
-    let go_key = std::env::var(OPENCODE_GO.api_key_env)
-        .ok()
-        .filter(|key| !key.trim().is_empty());
+    let go_key = nonblank_env(OPENCODE_GO.api_key_env);
     if let Some(key) = &go_key {
         match detect_go("https://opencode.ai/inference/go/v1/usage", key).await {
             Ok(go) => detected.push(go),
@@ -219,18 +228,10 @@ pub async fn detect_all() -> Vec<Detected> {
     }
 
     // GOOGLE_AI_API_KEY as alias for GEMINI_API_KEY
-    if std::env::var("GOOGLE_AI_API_KEY").is_ok() && !detected.iter().any(|d| d.name == "gemini") {
+    if nonblank_env("GOOGLE_AI_API_KEY").is_some() && !detected.iter().any(|d| d.name == "gemini") {
         detected.push(Detected {
-            name: "gemini",
-            provider: ProviderType::Gemini,
-            model: GEMINI_API.model.to_string(),
-            base_url: None,
-            // intentionally no api_key_env: the rig gemini client reads GEMINI_API_KEY;
-            // we note in init output that the user should alias it
-            api_key_env: None,
-            auth: None,
-            source: "env var (GOOGLE_AI_API_KEY — alias GEMINI_API_KEY)",
-            local_server: false,
+            api_key_env: Some("GOOGLE_AI_API_KEY"),
+            ..from_def(&GEMINI_API, "env var")
         });
     }
 
@@ -260,7 +261,9 @@ pub async fn detect_all() -> Vec<Detected> {
     // ChatGPT/Codex subscription token (Codex CLI) — research-only path, see README warning.
     // Only surface it when no paid OpenAI key already covers the OpenAI family, to avoid a
     // redundant second OpenAI-flavored reviewer.
-    if !detected.iter().any(|d| d.name == "openai")
+    if !detected
+        .iter()
+        .any(|d| d.name == "openai" && d.missing_key().is_none())
         && let Some(d) = detect_codex()
     {
         detected.push(d);
@@ -478,7 +481,7 @@ fn lmstudio_app_exists() -> bool {
 }
 
 fn detect_databricks() -> Option<Detected> {
-    let has_token = std::env::var("DATABRICKS_TOKEN").is_ok();
+    let has_token = nonblank_env("DATABRICKS_TOKEN").is_some();
     let has_cli = std::process::Command::new("which")
         .arg("databricks")
         .output()
@@ -489,10 +492,7 @@ fn detect_databricks() -> Option<Detected> {
         return None;
     }
 
-    let host = std::env::var("DATABRICKS_HOST")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(read_databricks_host_from_cfg)?;
+    let host = nonblank_env("DATABRICKS_HOST").or_else(read_databricks_host_from_cfg)?;
 
     let base_url = format!("{}/serving-endpoints", host.trim_end_matches('/'));
     let source = if has_token {
