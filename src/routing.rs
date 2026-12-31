@@ -31,12 +31,10 @@ pub(crate) fn build_reviewer_pool(
             return None;
         }
         let env = env.unwrap_or("OPENCODE_API_KEY");
-        let url = url
-            .unwrap_or("https://opencode.ai/inference/go")
-            .trim_end_matches('/');
+        let url = nitpicker_agent::opencode::go_base_url_override(url);
         Some(
             quotas
-                .entry((env.to_owned(), url.to_owned()))
+                .entry((env.to_owned(), url.map(str::to_owned)))
                 .or_default()
                 .clone(),
         )

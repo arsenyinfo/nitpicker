@@ -10,6 +10,8 @@ Notable user-visible changes are recorded here. The format follows
 
 - `nitpicker init` detects OpenCode Go via its usage endpoint. Pay-as-you-go Console
   remains opt-in.
+- OpenCode Go supports Gemini 4 Argon via GenerateContent and both SubQ Savant
+  models via Responses, plus reasoning efforts for Kimi K3.2 Flash.
 
 ### Changed
 

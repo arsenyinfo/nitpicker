@@ -286,8 +286,11 @@ can configure Go manually. Pay-as-you-go Console requires
 an explicit `provider = "opencode"`. Go's own **Use balance** setting can still
 charge your workspace for usage beyond the subscription limits.
 
-Set `reasoning` to an effort the model supports, or omit it to keep the provider
-default. For example, `glm-5.3` accepts `low`, `high`, and `max`.
+Use an ID from the [Go model catalog](https://opencode.ai/inference/go/v1/models).
+Nitpicker selects Chat Completions, Responses, Messages, or Gemini GenerateContent
+from bundled model data. Set `reasoning` to a supported effort or omit it for the
+provider default. For example, `glm-5.3` accepts `low`, `high`, and `max`.
+Rig's OpenCode adapters don't support `reasoning = "off"`.
 
 ```toml
 [[reviewer]]
@@ -301,7 +304,8 @@ Go keeps a separate session for each agent and standalone request, including ret
 On models that cannot force a specific tool, nitpicker narrows the available tools
 and checks the result locally. With `--fallback`, an exhausted Go allowance skips
 other known paid Go models using the same `api_key_env` and `base_url` for this run.
-Free models and other credentials remain eligible.
+An individual model's quota error leaves other models available. Free models and
+other credentials remain eligible.
 
 ---
 

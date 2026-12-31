@@ -1654,7 +1654,13 @@ impl LLMProvider {
                 Ok(Box::new(OpenCodeClient {
                     service: *service,
                     key: key.into(),
-                    base_url: base_url.clone(),
+                    base_url: match service {
+                        OpenCodeService::Console => base_url.clone(),
+                        OpenCodeService::Go => {
+                            crate::opencode::go_base_url_override(base_url.as_deref())
+                                .map(str::to_owned)
+                        }
+                    },
                     http,
                 }))
             }
@@ -1684,16 +1690,31 @@ impl LLMClient for OpenCodeClient {
         if let Some(url) = &self.base_url {
             options = options.base_url(url);
         }
-        let model = Catalog::builtin().connect_with(reference.as_str(), options)?;
         let mut request = CompletionRequest::from(completion);
-        if matches!(self.service, OpenCodeService::Go) {
-            crate::opencode::adapt_go_tools(&model_name, &mut request);
-            request.options.cache_key = Some(
-                OPENCODE_SESSION
+        let model = match self.service {
+            OpenCodeService::Console => {
+                Catalog::builtin().connect_with(reference.as_str(), options)?
+            }
+            OpenCodeService::Go => {
+                crate::opencode::adapt_go_tools(&model_name, &mut request);
+                let session = OPENCODE_SESSION
                     .try_with(String::clone)
-                    .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string()),
-            );
-        }
+                    .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+                if crate::opencode::uses_generate_content(&model_name) {
+                    crate::opencode::generate_content(
+                        &model_name,
+                        self.base_url.as_deref(),
+                        &self.key,
+                        &session,
+                        self.http.clone(),
+                    )
+                    .await?
+                } else {
+                    request.options.cache_key = Some(session);
+                    crate::opencode::GO_CATALOG.connect_with(reference.as_str(), options)?
+                }
+            }
+        };
         let response = model
             .call(request)
             .await
@@ -2507,23 +2528,47 @@ pub(crate) mod tests {
             "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
             "usage": {"input_tokens": 1, "output_tokens": 1}
         });
-        for (model, effort, field, reply) in [
+        for (model, effort, field, endpoint, reply) in [
             (
                 "glm-5.3",
                 ReasoningEffort::High,
                 "/reasoning_effort",
+                "/openai/v1/chat/completions",
                 chat_reply(),
             ),
             (
                 "gpt-6-luna",
                 ReasoningEffort::High,
                 "/reasoning/effort",
+                "/openai/v1/responses",
+                responses.clone(),
+            ),
+            (
+                "subq-savant-1.4",
+                ReasoningEffort::Low,
+                "/reasoning/effort",
+                "/openai/v1/responses",
+                responses.clone(),
+            ),
+            (
+                "subq-savant-1.5",
+                ReasoningEffort::Max,
+                "/reasoning/effort",
+                "/openai/v1/responses",
                 responses,
+            ),
+            (
+                "kimi-k3.2-flash",
+                ReasoningEffort::High,
+                "/reasoning_effort",
+                "/openai/v1/chat/completions",
+                chat_reply(),
             ),
             (
                 "qwen3.8-flash",
                 ReasoningEffort::Low,
                 "/output_config/effort",
+                "/v1/messages",
                 messages,
             ),
         ] {
@@ -2536,13 +2581,50 @@ pub(crate) mod tests {
             };
             assert_eq!(client.completion(request).await.unwrap().text(), "ok");
             let (headers, body) = server.await.unwrap();
+            assert_eq!(headers.split_whitespace().nth(1), Some(endpoint), "{model}");
             assert_eq!(body.pointer(field), Some(&json!(effort)), "{model}");
-            assert!(
-                headers
-                    .lines()
-                    .any(|line| line.starts_with("x-opencode-session: "))
-            );
+            go_session(&headers);
         }
+    }
+
+    #[tokio::test]
+    async fn go_generate_content_keeps_gateway_auth_and_session_across_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = go_at(&listener).with_retry().into_arc();
+        let server = tokio::spawn(async move {
+            let failed = exchange_status(&listener, "503 Unavailable", json!({})).await;
+            let reply = json!({
+                "candidates": [{"content": {"role":"model","parts":[{"text":"ok"}]},
+                    "finishReason":"STOP"}]
+            });
+            [failed, exchange_http(&listener, reply).await]
+        });
+        let answer = client
+            .completion(Completion {
+                model: "gemini-4-argon".into(),
+                reasoning: Some(ReasoningEffort::Medium),
+                ..test_completion()
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.text(), "ok");
+        let sessions = server.await.unwrap().map(|(headers, body)| {
+            let mut lines = headers.lines();
+            assert_eq!(
+                lines.next(),
+                Some("POST /google/v1beta/models/gemini-4-argon:generateContent HTTP/1.1")
+            );
+            let fields: std::collections::HashMap<_, _> =
+                lines.filter_map(|h| h.split_once(": ")).collect();
+            assert_eq!(fields["authorization"], "Bearer local");
+            assert!(!fields.contains_key("x-goog-api-key"));
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "medium"
+            );
+            go_session(&headers)
+        });
+        assert_eq!(sessions[0], sessions[1]);
     }
 
     #[tokio::test]

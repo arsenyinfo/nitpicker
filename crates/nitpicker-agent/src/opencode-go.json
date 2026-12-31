@@ -4,7 +4,7 @@
   "deepseek-v4-pro": {"paid":true,"choices":["auto","none","required","tool"]},
   "deepseek-v4.1-flash": {"paid":true,"choices":["auto","none","required","tool"]},
   "deepseek-v4.1-flash-fast": {"paid":true,"choices":["auto","none","required","tool"]},
-  "gemini-4-argon": {"paid":true,"choices":["auto","none","required","tool"]},
+  "gemini-4-argon": {"paid":true,"choices":["auto","none","required","tool"],"generate_content":true},
   "glm-5.3": {"paid":true,"choices":["auto"]},
   "glm-5.3-flash": {"paid":true,"choices":["auto"]},
   "glm-5.4": {"paid":true,"choices":["auto"]},
