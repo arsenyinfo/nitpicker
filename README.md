@@ -304,6 +304,7 @@ Go keeps a separate session for each agent and standalone request, including ret
 On models that cannot force a specific tool, nitpicker narrows the available tools
 and checks the result locally. With `--fallback`, an exhausted Go allowance skips
 other known paid Go models using the same `api_key_env` and `base_url` for this run.
+Reviewers waiting to retry switch routes immediately. In-flight requests can finish.
 An individual model's quota error leaves other models available. Free models and
 other credentials remain eligible.
 

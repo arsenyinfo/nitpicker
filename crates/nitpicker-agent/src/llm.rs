@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tracing::field::Empty;
 use tracing::{Instrument, debug, info_span, warn};
 
@@ -601,7 +601,9 @@ impl<C: LLMClient> RetryingLLM<C> {
                             diagnosis,
                             "retrying after empty model response"
                         );
-                        tokio::time::sleep(backoff).await;
+                        if !wait_for_retry(backoff).await {
+                            eyre::bail!("shared quota exhausted after empty response: {diagnosis}");
+                        }
                         continue;
                     }
                     return Ok(response);
@@ -624,7 +626,9 @@ impl<C: LLMClient> RetryingLLM<C> {
                         error = %err,
                         "retrying model completion after error"
                     );
-                    tokio::time::sleep(backoff).await;
+                    if !wait_for_retry(backoff).await {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -643,7 +647,28 @@ pub struct AlloySlot {
 /// Run-local allowance shared by routes on the same subscription. Only an
 /// explicit subscription limit can disable other routes.
 #[derive(Clone, Default)]
-pub struct SharedQuota(Arc<AtomicBool>);
+pub struct SharedQuota(watch::Sender<bool>);
+
+tokio::task_local! {
+    // The same retry-wrapped client can serve different fallback slots.
+    static RETRY_QUOTA: Option<SharedQuota>;
+}
+
+// Wake backoffs when a sibling exhausts the allowance. An in-flight request
+// may still succeed, so only interrupt the wait between attempts.
+async fn wait_for_retry(backoff: Duration) -> bool {
+    let timer = tokio::time::sleep(backoff);
+    let Ok(Some(quota)) = RETRY_QUOTA.try_with(Clone::clone) else {
+        timer.await;
+        return true;
+    };
+    let mut exhausted = quota.0.subscribe();
+    tokio::select! {
+        biased;
+        _ = exhausted.wait_for(|&limited| limited) => false,
+        () = timer => true,
+    }
+}
 
 /// A fallback-capable route. Unlike the legacy public [`AlloySlot`] shape, clones share their
 /// run-local availability and warning state so independent reviewer/aggregator clients stop
@@ -681,17 +706,14 @@ impl FallbackSlot {
 
     fn is_available(&self) -> bool {
         !self.unavailable.load(Ordering::Acquire)
-            && self
-                .quota
-                .as_ref()
-                .is_none_or(|q| !q.0.load(Ordering::Acquire))
+            && self.quota.as_ref().is_none_or(|q| !*q.0.borrow())
     }
 
     fn mark_unavailable(&self, class: ProviderFailureClass) {
         if class == ProviderFailureClass::PermanentQuota(QuotaScope::Subscription)
             && let Some(quota) = &self.quota
         {
-            quota.0.store(true, Ordering::Release);
+            quota.0.send_replace(true);
         }
         self.unavailable.store(true, Ordering::Release);
     }
@@ -898,7 +920,10 @@ async fn complete_from_slots(
         // A cap belongs to the selected model route, not the logical role whose turn this is.
         request.max_tokens = slot.max_tokens;
         attempted_models.push(slot.model.clone());
-        let (err, sticky_failure) = match slot.client.completion(request).await {
+        let response = RETRY_QUOTA
+            .scope(slot.quota.clone(), slot.client.completion(request))
+            .await;
+        let (err, sticky_failure) = match response {
             Ok(mut response) => {
                 let protocol_error = match &response.finish_reason {
                     FinishReason::MaxTokens => Some(format!(
@@ -2928,6 +2953,37 @@ pub(crate) mod tests {
         second.completion(test_completion()).await.unwrap();
 
         assert_eq!(quota_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_quota_exhaustion_interrupts_retry_backoff() {
+        let quota = SharedQuota::default();
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let retrying = RecordingClient {
+            fail: true,
+            calls: calls.clone(),
+        }
+        .with_retry()
+        .into_arc();
+        let first =
+            FallbackSlot::new(retrying, "first", None).with_shared_quota(Some(quota.clone()));
+        let (healthy, _) = recording_slot("healthy", None, false);
+        let client = PriorityClient::new(vec![first, healthy.clone()]).unwrap();
+        let mut pending = client.completion(test_completion());
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        let limit = provider_error(Some(429), r#"{"error":{"type":"GoUsageLimitError"}}"#);
+        let (second, _) = scripted_slot("second", vec![Err(limit)]);
+        let sibling =
+            PriorityClient::new(vec![second.with_shared_quota(Some(quota)), healthy]).unwrap();
+        sibling.completion(test_completion()).await.unwrap();
+
+        let now = tokio::time::Instant::now();
+        let result = pending.await.unwrap();
+        assert_eq!(result.selected_model.as_deref(), Some("healthy"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(tokio::time::Instant::now(), now);
     }
 
     #[tokio::test]

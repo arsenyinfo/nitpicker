@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -219,6 +220,21 @@ fn init_selects_only_usable_credentials_and_ignores_blank_free_keys() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let exports = stdout
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            match words.next()? {
+                "export" => words.next()?.split_once('=').map(|(key, _)| key),
+                _ => None,
+            }
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        exports,
+        BTreeSet::from(["OPENCODE_API_KEY", "OPENROUTER_API_KEY"])
+    );
     let generated = fs::read_to_string(fixture.repo.join("nitpicker.toml")).unwrap();
     let config: nitpicker_agent::config::Config = toml::from_str(&generated).unwrap();
     assert_eq!(
