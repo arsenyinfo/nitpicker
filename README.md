@@ -161,6 +161,14 @@ nitpicker init --global    # creates ~/.nitpicker/config.toml
 nitpicker init --free      # configures free OpenRouter models
 ```
 
+When a remote provider has usable credentials, `init` leaves detected Ollama
+and LM Studio reviewers commented out. Uncomment a local reviewer to use it
+alongside remote models. Local-only setups still work automatically.
+
+`init` enables debate when it selects two distinct remote providers. With a
+usable OpenRouter key, `init --free` selects two free routes and enables
+fallback, keeping reviews parallel even if Go is also available.
+
 Configuration resolution order: `--config <path>` > `./nitpicker.toml` > `~/.nitpicker/config.toml`.
 
 ### Example `nitpicker.toml`
@@ -278,8 +286,19 @@ Use an API key from [OpenCode Console](https://opencode.ai/console) and set
 Use the model ID without the provider prefix. Console's free chat models are
 restricted to the OpenCode client.
 
-Set `reasoning` to an effort the model supports, or omit it to keep the provider
-default. For example, `glm-5.3` accepts `low`, `high`, and `max`.
+With `OPENCODE_API_KEY` set, `nitpicker init` checks the [Go usage endpoint](https://opencode.ai/docs/console/go/#usage)
+and offers `glm-5.3` if the key has a Go subscription. This check uses no model tokens.
+If you only have a saved Go login in OpenCode, `init` shows an export hint. Set
+`OPENCODE_API_KEY` before running `init` to activate Go. If the check fails, you
+can configure Go manually. Pay-as-you-go Console requires
+an explicit `provider = "opencode"`. Go's own **Use balance** setting can still
+charge your workspace for usage beyond the subscription limits.
+
+Use an ID from the [Go model catalog](https://opencode.ai/inference/go/v1/models).
+Nitpicker selects Chat Completions, Responses, Messages, or Gemini GenerateContent
+from bundled model data. Set `reasoning` to a supported effort or omit it for the
+provider default. For example, `glm-5.3` accepts `low`, `high`, and `max`.
+Rig's OpenCode adapters don't support `reasoning = "off"`.
 
 ```toml
 [[reviewer]]
@@ -288,6 +307,14 @@ provider = "opencode-go"
 model = "glm-5.3"
 reasoning = "high"
 ```
+
+Go keeps a separate session for each agent and standalone request, including retries.
+On models that cannot force a specific tool, nitpicker narrows the available tools
+and checks the result locally. With `--fallback`, an exhausted Go allowance skips
+other known paid Go models using the same `api_key_env` and `base_url` for this run.
+Reviewers waiting to retry switch routes immediately. In-flight requests can finish.
+An individual model's quota error leaves other models available. Free models and
+other credentials remain eligible.
 
 ---
 

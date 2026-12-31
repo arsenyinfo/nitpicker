@@ -2,20 +2,44 @@
 //! clients, fallback priority rings, the Alloy pool, and the aggregator's fallback chain.
 
 use eyre::Result;
-use nitpicker_agent::config::Config;
-use nitpicker_agent::llm::{AlloyClient, AlloySlot, FallbackSlot, LLMClientDyn, PriorityClient};
+use nitpicker_agent::config::{Config, ProviderType};
+use nitpicker_agent::llm::{
+    AlloyClient, AlloySlot, FallbackSlot, LLMClientDyn, PriorityClient, SharedQuota,
+};
 use nitpicker_agent::provider::{build_aggregator_client, build_reviewer_client};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::warn;
 
-pub(crate) type ReviewerClientPool = Vec<std::result::Result<FallbackSlot, String>>;
+pub(crate) struct ReviewerClientPool {
+    pub routes: Vec<std::result::Result<FallbackSlot, String>>,
+    // Parallel review builds the aggregator after all reviewers have finished.
+    aggregator_quota: Option<SharedQuota>,
+}
 
 pub(crate) fn build_reviewer_pool(
     config: &Config,
     gemini_proxy: &crate::proxy::GeminiProxy,
     proxy_url: Option<&str>,
 ) -> ReviewerClientPool {
-    config
+    // Key by credential source and gateway. Never retain or log the secret itself.
+    let mut quotas = HashMap::<_, SharedQuota>::new();
+    let mut quota = |provider: ProviderType, model: &str, env: Option<&str>, url: Option<&str>| {
+        if !matches!(provider, ProviderType::OpenCodeGo)
+            || !nitpicker_agent::opencode::shares_go_allowance(model)
+        {
+            return None;
+        }
+        let env = env.unwrap_or("OPENCODE_API_KEY");
+        let url = nitpicker_agent::opencode::go_base_url_override(url);
+        Some(
+            quotas
+                .entry((env.to_owned(), url.map(str::to_owned)))
+                .or_default()
+                .clone(),
+        )
+    };
+    let routes = config
         .reviewer
         .iter()
         .map(|reviewer| {
@@ -29,10 +53,26 @@ pub(crate) fn build_reviewer_pool(
                 .annotate(build_reviewer_client(reviewer, proxy_url))
                 .map(|client| {
                     FallbackSlot::new(client, reviewer.model.clone(), reviewer.max_tokens)
+                        .with_shared_quota(quota(
+                            reviewer.provider,
+                            &reviewer.model,
+                            reviewer.api_key_env.as_deref(),
+                            reviewer.base_url.as_deref(),
+                        ))
                 })
                 .map_err(|err| format!("{err:#}"))
         })
-        .collect()
+        .collect();
+    let agg = &config.aggregator;
+    ReviewerClientPool {
+        routes,
+        aggregator_quota: quota(
+            agg.provider,
+            &agg.model,
+            agg.api_key_env.as_deref(),
+            agg.base_url.as_deref(),
+        ),
+    }
 }
 
 /// A fallback/alloy agent may run on any healthy reviewer route, while compaction happens before
@@ -87,6 +127,7 @@ fn reviewer_client_with_deferred_route(
     deferred_index: Option<usize>,
     fallback: bool,
 ) -> Result<Arc<dyn nitpicker_agent::llm::LLMClientDyn>> {
+    let pool = &pool.routes;
     if !fallback {
         return match &pool[primary_index] {
             Ok(slot) => Ok(slot.client()),
@@ -140,6 +181,7 @@ pub(crate) fn alloy_client(
     pool: &ReviewerClientPool,
     fallback: bool,
 ) -> Result<Arc<dyn nitpicker_agent::llm::LLMClientDyn>> {
+    let pool = &pool.routes;
     let mut slots = Vec::with_capacity(pool.len());
     for route in pool {
         match route {
@@ -178,16 +220,19 @@ pub(crate) fn aggregator_client(
         return primary;
     }
 
-    let mut slots = Vec::with_capacity(1 + reviewer_pool.len());
+    let mut slots = Vec::with_capacity(1 + reviewer_pool.routes.len());
     match primary {
-        Ok(client) => slots.push(FallbackSlot::new(
-            client,
-            config.aggregator.model.clone(),
-            Some(config.aggregator_max_tokens()),
-        )),
+        Ok(client) => slots.push(
+            FallbackSlot::new(
+                client,
+                config.aggregator.model.clone(),
+                Some(config.aggregator_max_tokens()),
+            )
+            .with_shared_quota(reviewer_pool.aggregator_quota.clone()),
+        ),
         Err(err) => warn!(error = %err, "aggregator route unavailable; trying reviewer pool"),
     }
-    for route in reviewer_pool {
+    for route in &reviewer_pool.routes {
         match route {
             Ok(slot) => slots.push(slot.clone()),
             Err(message) => warn!(

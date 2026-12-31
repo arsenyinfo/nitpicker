@@ -84,6 +84,7 @@ crates/nitpicker-agent/  — published library crate `nitpicker-agent`
   codex.rs        ChatGPT/Codex subscription auth — reuses `~/.codex/auth.json`
   azure.rs        Azure AD token auth for Foundry-hosted models (feature `azure`, off by default)
   openrouter.rs   OpenRouter free-model resolution
+  opencode.rs     Go routing, tool choices and shared-allowance membership
   prompts.rs      `subagent_system_prompt()` (the default; overridable per AgentConfig)
   prompts/        generic loop contracts owned by the library: compaction, final-turn handling,
                   and the fallback subagent protocol
@@ -349,7 +350,10 @@ path surfaces after the clone/checkout but still before the first model call.
 - `TokenUsage::from_provider` takes Rig's normalized usage. Input already includes cache reads and writes; never add them again. Missing counts become zero, and nitpicker computes its own `total_tokens = input + output` with saturation.
 - `CompletionResponse::text()` strips inline `<think>` blocks. Outside a block, an opening tag counts only at the start of a line (after whitespace or other think tags), so prose mentioning `<think>` mid-sentence survives. For an unterminated block it only recovers a suffix when the structured reasoning matches the block prefix at a word boundary. Reasoning blocks are concatenated without separators since gateways can split them mid-sentence.
 - `RigClient` uses Rig's normalized responses, preserving their assistant origin for native replay. Anthropic and Foundry use tools/system cache markers plus the moving top-level breakpoint; custom Anthropic gateways remain uncached. OpenRouter retries Gemini thought-signature rejections once with reasoning dropped from the history. OpenRouter requests go through `CacheMarkedChat`, which wraps Rig's chat wire and, per `Completion.cache_breakpoints`, rewrites the encoded body to put `cache_control` on the system message and/or the last message's last text block (Rig only offers OpenRouter's top-level marker, which Anthropic applies to the last cacheable block: a one-shot call's unique input). `None` leaves the body untouched. `run_agent` takes the setting from `AgentConfig` (subagents inherit it); compaction always sends `None`, since its system prompt differs from the agent's and a marked prefix would never be read back.
-- OpenCode Console and Go use Rig's catalog to select the wire and map supported reasoning efforts. Both crates pin Rig 0.48.0-rc.5; earlier stable releases reject typed OpenCode reasoning. Go takes an opaque ID scoped to `run_agent` (including retries and compaction); subagents receive their own ID.
+- OpenCode Console and Go use Rig's catalog to select the wire and map supported reasoning efforts. Both crates pin Rig 0.48.0-rc.5; earlier stable releases reject typed OpenCode reasoning. Go takes an opaque ID scoped to `run_agent` (including retries and compaction); subagents receive their own ID. Standalone calls scope an ID around the outermost routing or retry loop (`in_completion_session`).
+- Refresh `opencode-go.json` and `opencode-go-rig.json` with Rig upgrades. The first projects chat entries of `https://opencode.ai/inference/go/v1/models` by `id`: `paid` is `go.monthly_usage.go > 0`, `choices` is the chosen API's `capabilities.tools.choice` or `[]`. Use `recommended_api` except for Google models marked `generate_content`: Rig's Gemini wire sends GenerateContent via the Go gateway with bearer auth and the same session header. The second file adds missing Go rows in Rig's models.dev format for routing and effort validation. Remove rows as Rig picks them up.
+- Unknown Go models use automatic tool selection and independent quotas. `adapt_go_tools` modifies only the outgoing request. The Go client validates complete replies against the original explicit choice with `tool_protocol_error`, including for standalone calls. Empty replies still get retries; a conflicting reply goes straight to fallback when enabled.
+- `routing.rs` groups paid Go slots (including the aggregator) by key env name and gateway. Only `GoUsageLimitError` disables the group; vendor quotas and ordinary rate limits stay per route. `RETRY_QUOTA` scopes a slot's `SharedQuota` to its provider call, so exhaustion wakes reviewers waiting to retry and lets in-flight requests finish.
 - `AlloyClient` wraps model/client/token-cap slots and picks one at random per call (XBOW Alloy technique); `new_with_fallback_routes` keeps that random first choice and then tries the remaining shared routes in priority order. `PriorityClient` uses the same completion-boundary routing with a fixed first slot for non-Alloy fallback.
 - `RetryingLLM<C>` uses jittered exponential backoff (4 attempts, 250ms–5s; rate limits get 8 attempts at 5s–60s; retryable transport failures — `ProviderError::Http` whose inner error is transient (e.g. a reset connection), `Truncated`, or `Stalled` — get 10 attempts at 5s–60s without marking the fallback route unavailable; a permanent `Http` error is not retried). It uses Rig's typed `ProviderError` and structured error bodies; the outer 5xx status wins over nested quota data. Permanent quota errors skip retries and mark the fallback route unavailable. Azure/Codex refresh decisions read the same status.
 - `CompletionResponse::from_rig` promotes a reply containing a tool call to `ToolUse` unless the wire reason is truncating (`Length` → `MaxTokens`, `ContentFilter`): a call cut off mid-arguments is never executed, and the agent bails or fails over instead.
@@ -371,7 +375,7 @@ path surfaces after the clone/checkout but still before the first model call.
 - Concurrency: token cache + reqwest client live in one `CodexClient` (the token is supplied per-request, so unlike `AzureAdClient` there's no inner-client rebuild). `current_access` double-checks expiry under the lock so a concurrent subagent wave refreshes once; a 401 forces a single refresh-and-retry gated on the rejected access token (a burst of 401s collapses to one fetch). Wrapped with `.with_retry()` like every client; the 401 path is handled internally since RetryingLLM treats 401 as fatal.
 - The system prompt is sent as a leading `developer` input message, not top-level `instructions`: the backend leaves `instructions` out of the cached prefix, so every turn re-prefilled it (cache hit rate ~35–60% vs ~90%+).
 - Rig's ChatGPT dialect builds and folds the stateless Responses stream, including native encrypted reasoning replay. Nitpicker still owns read-only Codex credential reuse and refresh, requires a preamble, and derives a cache key over the model/system/tools prefix.
-- `init` detection (`detect.rs::detect_codex`) surfaces a logged-in Codex CLI as a commented `auth = "codex"` reviewer (`gpt-6.1-sol`) via `codex::auth_available()` (reuses the same `auth.json` parse, so API-key-mode files don't qualify), gated on no `openai`-named provider already detected.
+- `init` detection (`detect.rs::detect_codex`) surfaces a logged-in Codex CLI as an `auth = "codex"` reviewer (`gpt-6.1-sol`) via `codex::auth_available()` (reuses the same `auth.json` parse, so API-key-mode files don't qualify), gated on no usable `openai`-named provider already detected.
 - Research-only framing in user-facing copy (third-party use of the Codex OAuth client is arguably against OpenAI ToS), mirroring the AG2 gemini path. Tokens are never logged.
 
 ### Tools (`tools.rs`)
@@ -414,6 +418,7 @@ The legacy `auth = "oauth"` (browser PKCE flow with file-backed token storage) w
 ## Configuration
 
 Provider detection defaults are GPT-6.1 Sol (`gpt-6.1-sol`) for OpenAI/Codex,
+`glm-5.3` for OpenCode Go,
 Claude Sonnet 5.5 (`claude-sonnet-5-5`) for Anthropic, Mistral Large 4
 (`mistral-large-4`), DeepSeek V4.1 Flash 1017 (`deepseek/deepseek-v4.1-flash-1017`)
 for OpenRouter, MiniMax M3.1 Flash (`MiniMax-M3.1-Flash`), and
@@ -426,9 +431,17 @@ Config hierarchy (first wins):
 2. `nitpicker.toml` in repo root
 3. `~/.nitpicker/config.toml` (global)
 
+`init` checks `OPENCODE_API_KEY` against the fixed Go usage URL with redirects disabled.
+An explicit `opencode-go` entry in OpenCode's `auth.json` is a setup hint only when the
+env key is absent. `init` never copies that key or selects pay-as-you-go Console.
+`Detected::missing_key` excludes missing or blank remote keys before reviewer selection,
+`--free` preference and debate/fallback counts. `prioritize_init_detected` selects
+local servers only when no usable remote provider exists. Setup hints and excess providers use
+the same TOML serialization as active reviewers, with every physical line commented.
+
 Reviewers automatically load project context from `CLAUDE.md` or `AGENTS.md` if present in the repo root.
 
-`nitpicker init --free` prefers OpenRouter in the generated config and writes `model = "free"` for OpenRouter slots when `OPENROUTER_API_KEY` is set. When the generated config uses two reviewer slots, it emits two OpenRouter free reviewers so both slots get free-model auto-selection. If the key is missing, init warns and falls back to the normal provider order.
+`build_init_config` derives defaults from the selected reviewers: two routes enable fallback, two distinct remote providers enable debate. `nitpicker init --free` with a usable `OPENROUTER_API_KEY` selects two OpenRouter `model = "free"` reviewers in parallel. Other detected providers stay commented. If the key is missing, init warns and falls back to the normal provider order.
 
 ## Adding a new provider
 

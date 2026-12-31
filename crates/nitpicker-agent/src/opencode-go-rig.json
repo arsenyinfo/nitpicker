@@ -1,0 +1,24 @@
+{
+  "opencode-go": {
+    "models": {
+      "kimi-k3.2-flash": {
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type":"effort","values":["low","high","max"]}],
+        "rig": {"reasoning_field":"reasoning_content"}
+      },
+      "subq-savant-1.4": {
+        "provider": {"shape":"responses"},
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type":"effort","values":["low","high","max"]}]
+      },
+      "subq-savant-1.5": {
+        "provider": {"shape":"responses"},
+        "tool_call": true,
+        "reasoning": true,
+        "reasoning_options": [{"type":"effort","values":["low","high","max"]}]
+      }
+    }
+  }
+}

@@ -97,7 +97,8 @@ pub(crate) async fn run_review(
     // A dead Gemini proxy degrades only its own jobs normally; fallback mode skips that route and
     // continues through the configured reviewer order, with the startup cause still logged.
     let reviewer_clients = build_reviewer_pool(config, &gemini_proxy, proxy_url.as_deref());
-    let fallback_compact_threshold = reviewer_pool_compact_threshold(config, &reviewer_clients);
+    let fallback_compact_threshold =
+        reviewer_pool_compact_threshold(config, &reviewer_clients.routes);
     let reviewer_client_templates = (0..config.reviewer.len())
         .map(|reviewer_index| {
             reviewer_client(&reviewer_clients, reviewer_index, fallback)

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -194,6 +195,66 @@ fn commands_reject_inapplicable_flags_before_loading_config() {
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains(expected), "{args:?}: {error}");
     }
+}
+
+#[test]
+fn init_selects_only_usable_credentials_and_ignores_blank_free_keys() {
+    let fixture = Fixture::new();
+    let applications = fixture.home.join(".local/share/applications");
+    fs::create_dir_all(&applications).unwrap();
+    fs::write(
+        applications.join("lm-studio.desktop"),
+        "[Desktop Entry]\nName=LM Studio\n",
+    )
+    .unwrap();
+    let opencode = fixture.home.join("opencode");
+    fs::create_dir(&opencode).unwrap();
+    fs::write(
+        opencode.join("auth.json"),
+        r#"{
+            "opencode-go": {"type":"api","key":"synthetic-saved-key"},
+            "openrouter": {"type":"api","key":"synthetic-saved-key"}
+        }"#,
+    )
+    .unwrap();
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_nitpicker"))
+        .args(["init", "--free"])
+        .env("XDG_DATA_HOME", &fixture.home)
+        .env("GEMINI_API_KEY", "")
+        .env("GOOGLE_AI_API_KEY", "synthetic-env-key")
+        .env("OPENROUTER_API_KEY", "  ")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let exports = stdout
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            match words.next()? {
+                "export" => words.next()?.split_once('=').map(|(key, _)| key),
+                _ => None,
+            }
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        exports,
+        BTreeSet::from(["OPENCODE_API_KEY", "OPENROUTER_API_KEY"])
+    );
+    let generated = fs::read_to_string(fixture.repo.join("nitpicker.toml")).unwrap();
+    let config: nitpicker_agent::config::Config = toml::from_str(&generated).unwrap();
+    assert_eq!(
+        config.aggregator.api_key_env.as_deref(),
+        Some("GOOGLE_AI_API_KEY")
+    );
+    assert!(!config.default_debate());
+    assert!(!config.default_fallback());
+    assert_eq!(config.reviewer.len(), 1);
+    assert!(matches!(
+        config.reviewer[0].provider,
+        nitpicker_agent::config::ProviderType::Gemini
+    ));
 }
 
 #[test]
