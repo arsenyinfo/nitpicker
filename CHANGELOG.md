@@ -6,8 +6,15 @@ Notable user-visible changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `nitpicker init` detects OpenCode Go via its usage endpoint. Pay-as-you-go Console
+  remains opt-in.
+
 ### Changed
 
+- Go requests use the model's supported tool choices. With `--fallback`, exhausting
+  a Go allowance skips other paid models sharing the same credential source and gateway.
 - Rig 0.48.0-rc.5 adds support for `reasoning` on OpenCode Console and Go models with
   listed effort levels. Custom `nitpicker-agent` tools can use `ToolDefinition::new`
   to supply defaults for Rig's new `strict` and `provenance` fields.
@@ -16,6 +23,8 @@ Notable user-visible changes are recorded here. The format follows
 
 ### Fixed
 
+- Standalone OpenCode Go calls, including synthesis and `reflect`, keep their session ID
+  across retries and fallback attempts.
 - `nitpicker pr` compares against the PR's own base commit instead of the repository's default
   branch, so stacked and release-branch PRs are no longer reviewed together with their parent's
   commits. The commit is fetched from the PR's repository when it is not local; if that fails, the

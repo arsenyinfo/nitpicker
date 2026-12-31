@@ -151,7 +151,7 @@ impl<'a> From<&'a AggregatorConfig> for ClientSettings<'a> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum ProviderType {
     #[serde(rename = "anthropic", alias = "anthropic_compatible")]
     Anthropic,
@@ -607,7 +607,7 @@ mod tests {
                 validate_auth("[t]", settings).is_ok(),
                 supported && cfg!(feature = "azure"),
                 "{}",
-                serde_json::to_value(&provider).unwrap()
+                serde_json::to_value(provider).unwrap()
             );
         }
     }
@@ -634,7 +634,7 @@ mod tests {
                 assert!(
                     validate_auth("[t]", client_settings(&provider, Some(auth))).is_err(),
                     "{auth} on {}",
-                    serde_json::to_value(&provider).unwrap()
+                    serde_json::to_value(provider).unwrap()
                 );
             }
             for (field, invalid) in [
@@ -755,7 +755,7 @@ mod tests {
                 required_env_var(settings),
                 expected,
                 "{} auth={auth:?} base_url={base_url:?} api_key_env={api_key_env:?}",
-                serde_json::to_value(&provider).unwrap()
+                serde_json::to_value(provider).unwrap()
             );
         }
     }

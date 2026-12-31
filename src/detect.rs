@@ -1,3 +1,4 @@
+use nitpicker_agent::config::ProviderType;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,7 +8,7 @@ const AGY_KEYRING_AUTH: &str = "agy-keyring";
 
 pub struct Detected {
     pub name: &'static str,
-    pub provider: &'static str,
+    pub provider: ProviderType,
     pub model: String,
     pub base_url: Option<String>,
     pub api_key_env: Option<&'static str>,
@@ -19,7 +20,7 @@ pub struct Detected {
 
 struct ProviderDef {
     name: &'static str,
-    provider: &'static str,
+    provider: ProviderType,
     model: &'static str,
     base_url: Option<&'static str>,
     api_key_env: &'static str,
@@ -36,6 +37,7 @@ const PROVIDER_ORDER: &[&str] = &[
     "mistral",
     "zai",
     "minimax",
+    "opencode-go",
     // research-only subscription paths: rank above local servers (a real model beats a local one
     // for the primary slot) but below every paid API key, so they never displace a paid provider.
     "codex",
@@ -53,14 +55,14 @@ fn priority_index(name: &str) -> usize {
 
 static ANTHROPIC: ProviderDef = ProviderDef {
     name: "anthropic",
-    provider: "anthropic",
+    provider: ProviderType::Anthropic,
     model: "claude-sonnet-5-5",
     base_url: None,
     api_key_env: "ANTHROPIC_API_KEY",
 };
 static OPENAI: ProviderDef = ProviderDef {
     name: "openai",
-    provider: "openai",
+    provider: ProviderType::OpenAi,
     // Balanced default; cheaper tiers: gpt-6.1-terra, gpt-6-luna
     model: "gpt-6.1-sol",
     base_url: None,
@@ -68,45 +70,53 @@ static OPENAI: ProviderDef = ProviderDef {
 };
 static GEMINI_API: ProviderDef = ProviderDef {
     name: "gemini",
-    provider: "gemini",
+    provider: ProviderType::Gemini,
     model: "gemini-3.8-flash",
     base_url: None,
     api_key_env: "GEMINI_API_KEY",
 };
 static MISTRAL: ProviderDef = ProviderDef {
     name: "mistral",
-    provider: "openai",
+    provider: ProviderType::OpenAi,
     model: "mistral-large-4",
     base_url: Some("https://api.mistral.ai/v1"),
     api_key_env: "MISTRAL_API_KEY",
 };
 static OPENROUTER: ProviderDef = ProviderDef {
     name: "openrouter",
-    provider: "openrouter",
+    provider: ProviderType::OpenRouter,
     model: "deepseek/deepseek-v4.1-flash-1017",
     base_url: None,
     api_key_env: "OPENROUTER_API_KEY",
 };
 static KIMI: ProviderDef = ProviderDef {
     name: "kimi",
-    provider: "anthropic",
+    provider: ProviderType::Anthropic,
     model: "kimi-for-coding",
     base_url: Some("https://api.kimi.com/coding/"),
     api_key_env: "KIMI_API_KEY",
 };
 static ZAI: ProviderDef = ProviderDef {
     name: "zai",
-    provider: "anthropic",
+    provider: ProviderType::Anthropic,
     model: "glm-5.3",
     base_url: Some("https://api.z.ai/api/anthropic"),
     api_key_env: "ZAI_API_KEY",
 };
 static MINIMAX: ProviderDef = ProviderDef {
     name: "minimax",
-    provider: "anthropic",
+    provider: ProviderType::Anthropic,
     model: "MiniMax-M3.1-Flash",
     base_url: Some("https://api.minimax.io/anthropic"),
     api_key_env: "MINIMAX_API_KEY",
+};
+
+static OPENCODE_GO: ProviderDef = ProviderDef {
+    name: "opencode-go",
+    provider: ProviderType::OpenCodeGo,
+    model: "glm-5.3",
+    base_url: None,
+    api_key_env: "OPENCODE_API_KEY",
 };
 
 static ENV_PROVIDERS: &[&ProviderDef] = &[
@@ -129,6 +139,7 @@ fn opencode_name_to_provider(name: &str) -> Option<&'static ProviderDef> {
         "zai-coding-plan" | "zai" => Some(&ZAI),
         "mistral" => Some(&MISTRAL),
         "openrouter" => Some(&OPENROUTER),
+        "opencode-go" => Some(&OPENCODE_GO),
         _ => None,
     }
 }
@@ -153,6 +164,38 @@ struct OpencodeEntry {
     key: Option<String>,
 }
 
+// Console and Go take the same key. Only the Go usage endpoint confirms entitlement;
+// an exhausted meter still identifies a subscription. Never infer pay-as-you-go consent.
+async fn detect_go(url: &str, key: &str) -> eyre::Result<Detected> {
+    let response = reqwest::Client::builder()
+        .user_agent(concat!("nitpicker/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await?;
+    match response.status() {
+        reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::UNAUTHORIZED => eyre::bail!("OPENCODE_API_KEY was rejected"),
+        reqwest::StatusCode::FORBIDDEN => eyre::bail!("no Go subscription covers OPENCODE_API_KEY"),
+        status => eyre::bail!("Go usage endpoint returned {status}"),
+    }
+    let body: serde_json::Value = response.json().await?;
+    let mut source = "Go subscription";
+    for window in ["rolling", "weekly", "monthly"] {
+        match body["usage"][window]["status"].as_str() {
+            Some("ok") => {}
+            Some("rate-limited") => {
+                source = "Go subscription (limit reached; check Use balance in Console)"
+            }
+            _ => eyre::bail!("invalid {window} meter in Go usage response"),
+        }
+    }
+    Ok(from_def(&OPENCODE_GO, source))
+}
+
 pub async fn detect_all() -> Vec<Detected> {
     let mut detected: Vec<Detected> = Vec::new();
 
@@ -163,11 +206,23 @@ pub async fn detect_all() -> Vec<Detected> {
         }
     }
 
+    let go_key = std::env::var(OPENCODE_GO.api_key_env)
+        .ok()
+        .filter(|key| !key.trim().is_empty());
+    if let Some(key) = &go_key {
+        match detect_go("https://opencode.ai/inference/go/v1/usage", key).await {
+            Ok(go) => detected.push(go),
+            Err(error) => tracing::warn!(
+                "Skipping OpenCode Go: {error}. Set provider = \"opencode-go\" manually for Go or \"opencode\" for pay-as-you-go Console."
+            ),
+        }
+    }
+
     // GOOGLE_AI_API_KEY as alias for GEMINI_API_KEY
     if std::env::var("GOOGLE_AI_API_KEY").is_ok() && !detected.iter().any(|d| d.name == "gemini") {
         detected.push(Detected {
             name: "gemini",
-            provider: "gemini",
+            provider: ProviderType::Gemini,
             model: GEMINI_API.model.to_string(),
             base_url: None,
             // intentionally no api_key_env: the rig gemini client reads GEMINI_API_KEY;
@@ -190,6 +245,10 @@ pub async fn detect_all() -> Vec<Detected> {
 
     // opencode api-key providers not already found via env vars
     for d in detect_opencode() {
+        // A saved Go login is only a setup hint. A rejected env key takes precedence.
+        if matches!(d.provider, ProviderType::OpenCodeGo) && go_key.is_some() {
+            continue;
+        }
         let already = detected
             .iter()
             .any(|e| e.api_key_env == d.api_key_env || e.name == d.name);
@@ -240,7 +299,7 @@ fn detect_agy_keyring() -> Option<Detected> {
     match entry.get_password() {
         Ok(_) => Some(Detected {
             name: "gemini",
-            provider: "gemini",
+            provider: ProviderType::Gemini,
             model: "gemini-3.8-flash-tiered".to_string(),
             base_url: None,
             api_key_env: None,
@@ -255,7 +314,7 @@ fn detect_agy_keyring() -> Option<Detected> {
 fn detect_codex() -> Option<Detected> {
     nitpicker_agent::codex::auth_available().then(|| Detected {
         name: "codex",
-        provider: "openai",
+        provider: ProviderType::OpenAi,
         model: "gpt-6.1-sol".to_string(),
         base_url: None,
         api_key_env: None,
@@ -268,7 +327,7 @@ fn detect_codex() -> Option<Detected> {
 fn detect_grok() -> Option<Detected> {
     nitpicker_agent::grok::auth_available().then(|| Detected {
         name: "grok",
-        provider: "openai",
+        provider: ProviderType::OpenAi,
         model: "grok-4.7".to_string(),
         base_url: None,
         api_key_env: None,
@@ -349,7 +408,7 @@ async fn detect_ollama() -> Option<Detected> {
 fn ollama_detected(model: String, source: &'static str) -> Detected {
     Detected {
         name: "ollama",
-        provider: "openai",
+        provider: ProviderType::OpenAi,
         model,
         base_url: Some("http://localhost:11434/v1".to_string()),
         api_key_env: Some("OLLAMA_API_KEY"),
@@ -398,7 +457,7 @@ async fn detect_lmstudio() -> Option<Detected> {
 fn lmstudio_detected(model: String, source: &'static str) -> Detected {
     Detected {
         name: "lmstudio",
-        provider: "openai",
+        provider: ProviderType::OpenAi,
         model,
         base_url: Some("http://localhost:1234/v1".to_string()),
         api_key_env: Some("LMSTUDIO_API_KEY"),
@@ -444,7 +503,7 @@ fn detect_databricks() -> Option<Detected> {
 
     Some(Detected {
         name: "databricks",
-        provider: "openai",
+        provider: ProviderType::OpenAi,
         model: "databricks-claude-sonnet-5-5".to_string(),
         base_url: Some(base_url),
         api_key_env: Some("DATABRICKS_TOKEN"),
@@ -476,4 +535,57 @@ fn read_databricks_host_from_cfg() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn go_detection_requires_entitlement_even_when_the_key_works_for_console() {
+        let usage = r#"{"usage":{"rolling":{"status":"ok"},"weekly":{"status":"rate-limited"},"monthly":{"status":"ok"}}}"#;
+        for (status, body) in [
+            ("200 OK", usage),
+            ("200 OK", "{}"),
+            ("401 Unauthorized", "{}"),
+            ("403 Forbidden", "{}"),
+            ("503 Unavailable", "{}"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1/usage", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push(line.trim_end().to_owned());
+                }
+                assert_eq!(headers[0], "GET /v1/usage HTTP/1.1");
+                assert!(
+                    headers
+                        .iter()
+                        .any(|h| h == "authorization: Bearer test-key")
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let go = detect_go(&url, "test-key").await;
+            server.await.unwrap();
+            assert_eq!(go.is_ok(), body == usage, "{status}");
+            if let Ok(go) = go {
+                assert!(matches!(go.provider, ProviderType::OpenCodeGo));
+                assert_eq!(go.api_key_env, Some("OPENCODE_API_KEY"));
+                assert_eq!(go.model, "glm-5.3");
+            }
+        }
+    }
 }

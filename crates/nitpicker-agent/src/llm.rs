@@ -559,6 +559,12 @@ impl<T: LLMClient> WithRetryExt for T {}
 
 impl<C: LLMClient> LLMClient for RetryingLLM<C> {
     async fn completion(&self, completion: Completion) -> Result<CompletionResponse> {
+        in_completion_session(self.retry(completion)).await
+    }
+}
+
+impl<C: LLMClient> RetryingLLM<C> {
+    async fn retry(&self, completion: Completion) -> Result<CompletionResponse> {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
@@ -634,6 +640,11 @@ pub struct AlloySlot {
     pub max_tokens: Option<u64>,
 }
 
+/// Run-local allowance shared by routes on the same subscription. An exhausted
+/// short-term retry budget disables just the individual route.
+#[derive(Clone, Default)]
+pub struct SharedQuota(Arc<AtomicBool>);
+
 /// A fallback-capable route. Unlike the legacy public [`AlloySlot`] shape, clones share their
 /// run-local availability and warning state so independent reviewer/aggregator clients stop
 /// probing a quota-exhausted subscription and announce that one route failure only once.
@@ -643,6 +654,7 @@ pub struct FallbackSlot {
     model: String,
     max_tokens: Option<u64>,
     unavailable: Arc<AtomicBool>,
+    quota: Option<SharedQuota>,
     failover_warning_emitted: Arc<AtomicBool>,
 }
 
@@ -657,15 +669,30 @@ impl FallbackSlot {
             model: model.into(),
             max_tokens,
             unavailable: Arc::new(AtomicBool::new(false)),
+            quota: None,
             failover_warning_emitted: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn is_available(&self) -> bool {
-        !self.unavailable.load(Ordering::Acquire)
+    pub fn with_shared_quota(mut self, quota: Option<SharedQuota>) -> Self {
+        self.quota = quota;
+        self
     }
 
-    fn mark_unavailable(&self) {
+    fn is_available(&self) -> bool {
+        !self.unavailable.load(Ordering::Acquire)
+            && self
+                .quota
+                .as_ref()
+                .is_none_or(|q| !q.0.load(Ordering::Acquire))
+    }
+
+    fn mark_unavailable(&self, class: ProviderFailureClass) {
+        if class == ProviderFailureClass::PermanentQuota
+            && let Some(quota) = &self.quota
+        {
+            quota.0.store(true, Ordering::Release);
+        }
         self.unavailable.store(true, Ordering::Release);
     }
 
@@ -720,13 +747,13 @@ impl LLMClientDyn for PriorityClient {
         &self,
         completion: Completion,
     ) -> Pin<Box<dyn Future<Output = Result<CompletionResponse>> + Send + '_>> {
-        Box::pin(complete_from_slots(
+        Box::pin(in_completion_session(complete_from_slots(
             &self.slots,
             self.active_idx.load(Ordering::Acquire),
             true,
             completion,
             Some(&self.active_idx),
-        ))
+        )))
     }
 
     fn fork_for_agent(&self) -> Option<Arc<dyn LLMClientDyn>> {
@@ -785,13 +812,13 @@ impl LLMClientDyn for AlloyClient {
         completion: Completion,
     ) -> Pin<Box<dyn Future<Output = Result<CompletionResponse>> + Send + '_>> {
         match self.pick_idx() {
-            Some(start_idx) => Box::pin(complete_from_slots(
+            Some(start_idx) => Box::pin(in_completion_session(complete_from_slots(
                 &self.slots,
                 start_idx,
                 self.fallback,
                 completion,
                 None,
-            )),
+            ))),
             None => Box::pin(async {
                 eyre::bail!("all configured model routes are unavailable for this run")
             }),
@@ -809,6 +836,9 @@ fn requires_tool_call(tool_choice: &Option<ToolChoice>) -> bool {
 fn tool_protocol_error(completion: &Completion, response: &CompletionResponse) -> Option<String> {
     let calls = response.tool_calls();
     if response.finish_reason == FinishReason::ToolUse {
+        if matches!(completion.tool_choice, Some(ToolChoice::None)) {
+            return Some("called a tool on a text-only turn".to_string());
+        }
         let Some(calls) = calls.as_ref() else {
             return Some("reported tool use without returning a tool call".to_string());
         };
@@ -889,11 +919,11 @@ async fn complete_from_slots(
                 }
             }
             Err(err) => {
-                let sticky_failure = is_sticky_fallback_error(&err);
-                if sticky_failure {
-                    slot.mark_unavailable();
+                let class = classify_provider_failure(&err);
+                if class.is_sticky() {
+                    slot.mark_unavailable(class);
                 }
-                (err, sticky_failure)
+                (err, class.is_sticky())
             }
         };
         if let Some(next_idx) = (1..attempts - offset)
@@ -1074,6 +1104,8 @@ const PERMANENT_QUOTA_ERROR_CODES: &[&str] = &[
     "insufficient_quota",
     "usage_limit_reached",
     "billing_hard_limit_reached",
+    // OpenCode Go: shared rolling, weekly or monthly allowance (GoUsageLimitError).
+    "gousagelimiterror",
     // Grok CLI
     "subscription:free-usage-exhausted",
     "subscription:usage-exhausted",
@@ -1107,6 +1139,10 @@ enum ProviderFailureClass {
 }
 
 impl ProviderFailureClass {
+    fn is_sticky(self) -> bool {
+        matches!(self, Self::PermanentQuota | Self::RateLimit)
+    }
+
     /// Stable `error.type` vocabulary for the `llm.attempt` span.
     fn as_str(self) -> &'static str {
         match self {
@@ -1408,10 +1444,7 @@ pub fn is_operational_limit_error(err: &eyre::Report) -> bool {
 }
 
 fn is_sticky_fallback_error(err: &eyre::Report) -> bool {
-    matches!(
-        classify_provider_failure(err),
-        ProviderFailureClass::PermanentQuota | ProviderFailureClass::RateLimit
-    )
+    classify_provider_failure(err).is_sticky()
 }
 
 fn jittered_backoff(attempt: usize, base_backoff_ms: u64, max_backoff_ms: u64) -> Duration {
@@ -1514,6 +1547,19 @@ pub enum OpenCodeService {
 
 tokio::task_local! {
     pub(crate) static OPENCODE_SESSION: String;
+}
+
+// Synthesis, reflect and standalone library calls have no run_agent scope. The outermost
+// routing or retry loop owns their session; inner loops and agent turns keep the existing ID.
+async fn in_completion_session<T>(call: impl Future<Output = T>) -> T {
+    match OPENCODE_SESSION.try_with(|_| ()) {
+        Ok(()) => call.await,
+        Err(_) => {
+            OPENCODE_SESSION
+                .scope(uuid::Uuid::new_v4().to_string(), call)
+                .await
+        }
+    }
 }
 
 impl LLMProvider {
@@ -1629,6 +1675,7 @@ impl LLMClient for OpenCodeClient {
         let model = Catalog::builtin().connect_with(reference.as_str(), options)?;
         let mut request = CompletionRequest::from(completion);
         if matches!(self.service, OpenCodeService::Go) {
+            crate::opencode::adapt_go_tools(&model_name, &mut request);
             request.options.cache_key = Some(
                 OPENCODE_SESSION
                     .try_with(String::clone)
@@ -1962,6 +2009,14 @@ pub(crate) mod tests {
     }
 
     async fn exchange_http(listener: &TcpListener, response_body: Value) -> (String, Value) {
+        exchange_status(listener, "200 OK", response_body).await
+    }
+
+    async fn exchange_status(
+        listener: &TcpListener,
+        status: &str,
+        response_body: Value,
+    ) -> (String, Value) {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let header_end = loop {
@@ -1991,7 +2046,7 @@ pub(crate) mod tests {
 
         let response_body = response_body.to_string();
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
             response_body.len()
         );
         socket.write_all(response.as_bytes()).await.unwrap();
@@ -2328,6 +2383,104 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    fn go_session(headers: &str) -> uuid::Uuid {
+        let session = headers
+            .lines()
+            .find_map(|h| h.strip_prefix("x-opencode-session: "))
+            .unwrap();
+        uuid::Uuid::parse_str(session).unwrap()
+    }
+
+    #[tokio::test]
+    async fn standalone_go_retries_keep_a_session_only_for_that_completion() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = go_at(&listener).with_retry().into_arc();
+        let server = tokio::spawn(async move {
+            let failed = exchange_status(&listener, "503 Unavailable", json!({})).await;
+            let retried = exchange_http(&listener, chat_reply()).await;
+            let next = exchange_http(&listener, chat_reply()).await;
+            [failed, retried, next].map(|(headers, _)| go_session(&headers))
+        });
+        for _ in 0..2 {
+            client
+                .completion(Completion {
+                    model: "glm-5.3".into(),
+                    ..test_completion()
+                })
+                .await
+                .unwrap();
+        }
+        let [failed, retried, next] = server.await.unwrap();
+        assert_eq!(failed, retried);
+        assert_ne!(retried, next);
+    }
+
+    #[tokio::test]
+    async fn go_fallback_adapts_the_wire_and_enforces_the_original_terminal_choice() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let go = go_at(&listener).with_retry().into_arc();
+        let routes = ["glm-5.3", "kimi-k3", "deepseek-v4-pro"]
+            .map(|model| FallbackSlot::new(go.clone(), model, None));
+        let client = PriorityClient::new(routes.into()).unwrap();
+        let server = tokio::spawn(async move {
+            let auto = exchange_http(&listener, chat_reply()).await;
+            let mut wrong = tool_call_reply();
+            wrong["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = json!("grep");
+            let required = exchange_http(&listener, wrong).await;
+            let named = exchange_http(&listener, tool_call_reply()).await;
+            [auto, required, named]
+        });
+        let request = Completion {
+            tools: vec![tool_definition("grep"), tool_definition("read_file")],
+            tool_choice: Some(ToolChoice::Specific {
+                function_names: vec![ToolName::new("read_file").unwrap()],
+            }),
+            ..test_completion()
+        };
+        let result = client.completion(request).await.unwrap();
+        assert_eq!(result.selected_model.as_deref(), Some("deepseek-v4-pro"));
+        let requests = server.await.unwrap();
+        let sessions = requests.each_ref().map(|(headers, _)| go_session(headers));
+        assert_eq!(sessions, [sessions[0]; 3]);
+        let [auto, required, named] = requests.map(|(_, body)| body);
+        assert!(auto.get("tool_choice").is_none());
+        assert_eq!(required["tool_choice"], "required");
+        assert_eq!(named["tool_choice"]["function"]["name"], "read_file");
+        assert_eq!(named["tools"].as_array().unwrap().len(), 2);
+        for body in [auto, required] {
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+        }
+    }
+
+    #[tokio::test]
+    async fn go_text_only_turn_removes_tools_when_none_is_unsupported() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let go = go_at(&listener).into_arc();
+        let routes =
+            ["minimax-m4", "kimi-k3"].map(|model| FallbackSlot::new(go.clone(), model, None));
+        let client = PriorityClient::new(routes.into()).unwrap();
+        let server = tokio::spawn(async move {
+            let first = exchange_http(&listener, tool_call_reply()).await;
+            let second = exchange_http(&listener, chat_reply()).await;
+            [first, second]
+        });
+        let result = client
+            .completion(Completion {
+                tools: vec![tool_definition("read_file")],
+                tool_choice: Some(ToolChoice::None),
+                ..test_completion()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.selected_model.as_deref(), Some("kimi-k3"));
+        let [(_, auto), (_, none)] = server.await.unwrap();
+        assert!(auto.get("tools").is_none());
+        assert!(auto.get("tool_choice").is_none());
+        assert_eq!(none["tool_choice"], "none");
+        assert_eq!(none["tools"].as_array().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn opencode_go_encodes_reasoning_on_each_api() {
         let responses = json!({
@@ -2613,7 +2766,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn priority_client_reports_when_every_route_is_unavailable() {
         let (slot, calls) = recording_slot("unavailable", None, false);
-        slot.mark_unavailable();
+        slot.mark_unavailable(ProviderFailureClass::RateLimit);
         let client = PriorityClient::new(vec![slot]).unwrap();
 
         let err = client.completion(test_completion()).await.unwrap_err();
@@ -2657,7 +2810,7 @@ pub(crate) mod tests {
     #[test]
     fn alloy_random_start_excludes_unavailable_routes() {
         let (unavailable, _) = recording_slot("unavailable", None, false);
-        unavailable.mark_unavailable();
+        unavailable.mark_unavailable(ProviderFailureClass::RateLimit);
         let (first, _) = recording_slot("first", None, false);
         let (second, _) = recording_slot("second", None, false);
         let client =
@@ -2681,6 +2834,31 @@ pub(crate) mod tests {
         second.completion(test_completion()).await.unwrap();
 
         assert_eq!(quota_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_exhausted_allowances_disable_other_models_sharing_the_quota() {
+        for (status, code, expected, available) in [
+            (429, "GoUsageLimitError", "other", vec![2]),
+            (429, "RateLimitError", "second", vec![1, 2]),
+            (503, "GoUsageLimitError", "second", vec![0, 1, 2]),
+        ] {
+            let error = provider_error(Some(status), &json!({"error":{"type":code}}).to_string());
+            let quota = SharedQuota::default();
+            let (first, _) = scripted_slot("first", vec![Err(error)]);
+            let (second, _) = recording_slot("second", None, false);
+            let (other, _) = recording_slot("other", None, false);
+            let routes = vec![
+                first.with_shared_quota(Some(quota.clone())),
+                second.with_shared_quota(Some(quota)),
+                other.with_shared_quota(Some(SharedQuota::default())),
+            ];
+            let ordered = PriorityClient::new(routes.clone()).unwrap();
+            let alloy = AlloyClient::new_with_fallback_routes(routes).unwrap();
+            let result = ordered.completion(test_completion()).await.unwrap();
+            assert_eq!(result.selected_model.as_deref(), Some(expected));
+            assert_eq!(alloy.available_indices(), available);
+        }
     }
 
     fn reasoning_item(text: &str) -> AssistantContent {

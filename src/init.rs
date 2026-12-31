@@ -11,7 +11,7 @@ pub(crate) async fn run_init(path: PathBuf, prefer_free: bool) -> eyre::Result<(
         eyre::bail!(
             "no providers detected — set at least one of: \
              ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, \
-             OPENROUTER_API_KEY, KIMI_API_KEY, ZAI_API_KEY, MINIMAX_API_KEY, MISTRAL_API_KEY, \
+             OPENCODE_API_KEY (Go), OPENROUTER_API_KEY, KIMI_API_KEY, ZAI_API_KEY, MINIMAX_API_KEY, MISTRAL_API_KEY, \
              DATABRICKS_TOKEN (with DATABRICKS_HOST or ~/.databrickscfg)"
         );
     }
@@ -71,7 +71,10 @@ fn format_commented_reviewer(d: &detect::Detected) -> String {
         "# [[reviewer]]".to_string(),
         format!("# name = \"{}\"", d.name),
         format!("# model = \"{}\"", d.model),
-        format!("# provider = \"{}\"", d.provider),
+        format!(
+            "# provider = {}",
+            toml::Value::try_from(d.provider).expect("provider serializes as a string")
+        ),
     ];
     if let Some(url) = &d.base_url {
         lines.push(format!("# base_url = \"{url}\""));
@@ -102,7 +105,7 @@ fn build_init_config(
     let agg = detected[0];
     let aggregator = config::AggregatorConfig {
         model: init_model_for_detected(agg, prefer_openrouter_free),
-        provider: parse_provider_type(agg.provider),
+        provider: agg.provider,
         base_url: agg.base_url.clone(),
         api_key_env: agg.api_key_env.map(str::to_string),
         max_tokens: None,
@@ -173,7 +176,7 @@ fn make_reviewer(d: &detect::Detected, prefer_openrouter_free: bool) -> config::
     config::ReviewerConfig {
         name: d.name.to_string(),
         model: init_model_for_detected(d, prefer_openrouter_free),
-        provider: parse_provider_type(d.provider),
+        provider: d.provider,
         base_url: d.base_url.clone(),
         api_key_env: d.api_key_env.map(str::to_string),
         max_tokens: None,
@@ -213,23 +216,16 @@ fn init_model_for_detected(d: &detect::Detected, prefer_openrouter_free: bool) -
     d.model.clone()
 }
 
-fn parse_provider_type(s: &str) -> config::ProviderType {
-    match s {
-        "anthropic" => config::ProviderType::Anthropic,
-        "gemini" => config::ProviderType::Gemini,
-        "openrouter" => config::ProviderType::OpenRouter,
-        _ => config::ProviderType::OpenAi,
-    }
-}
-
 fn print_init_hints(detected: &[detect::Detected]) {
     let unset: Vec<&detect::Detected> = detected
         .iter()
         .filter(|d| {
             !d.local_server
-                && d.api_key_env
-                    .map(|env| std::env::var(env).is_err())
-                    .unwrap_or(false)
+                && d.api_key_env.is_some_and(|env| {
+                    std::env::var(env)
+                        .ok()
+                        .is_none_or(|key| key.trim().is_empty())
+                })
         })
         .collect();
 
@@ -267,8 +263,9 @@ pub(crate) fn init_config_path(global: bool, repo: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use config::ProviderType;
 
-    fn detected_provider(name: &'static str, provider: &'static str) -> detect::Detected {
+    fn detected_provider(name: &'static str, provider: ProviderType) -> detect::Detected {
         detect::Detected {
             name,
             provider,
@@ -283,10 +280,10 @@ mod tests {
 
     #[test]
     fn init_selection_preserves_order_and_deduplicates_names() {
-        let mut local = detected_provider("local", "openai");
+        let mut local = detected_provider("local", ProviderType::OpenAi);
         local.local_server = true;
-        let remote = detected_provider("remote", "anthropic");
-        let mut duplicate = detected_provider("remote", "gemini");
+        let remote = detected_provider("remote", ProviderType::Anthropic);
+        let mut duplicate = detected_provider("remote", ProviderType::Gemini);
         duplicate.model = "ignored-duplicate".into();
         for count in [1, 2] {
             let reviewers = pick_reviewers(&[&local, &remote, &duplicate], count, false);
@@ -309,9 +306,9 @@ mod tests {
     #[test]
     fn init_free_prioritization_is_stable_and_only_changes_openrouter_models() {
         let detected = [
-            detected_provider("first", "anthropic"),
-            detected_provider("openrouter", "openrouter"),
-            detected_provider("last", "gemini"),
+            detected_provider("first", ProviderType::Anthropic),
+            detected_provider("openrouter", ProviderType::OpenRouter),
+            detected_provider("last", ProviderType::Gemini),
         ];
         let names =
             |items: Vec<&detect::Detected>| items.iter().map(|d| d.name).collect::<Vec<_>>();
@@ -340,7 +337,7 @@ mod tests {
 
     #[test]
     fn init_template_and_commented_provider_bytes_are_stable() {
-        let mut provider = detected_provider("local", "openai");
+        let mut provider = detected_provider("local", ProviderType::OpenAi);
         provider.local_server = true;
         provider.base_url = Some("http://localhost:1234/v1".into());
         provider.api_key_env = Some("LOCAL_KEY");

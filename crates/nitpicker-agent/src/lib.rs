@@ -25,6 +25,7 @@ pub mod compact;
 pub mod config;
 pub mod grok;
 pub mod llm;
+pub mod opencode;
 pub mod openrouter;
 pub mod prompts;
 pub mod provider;

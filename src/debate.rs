@@ -792,8 +792,8 @@ fn resolve_roles(
         )?),
         false => None,
     };
-    let pool_threshold =
-        reviewer_pool.map(|pool| crate::routing::reviewer_pool_compact_threshold(config, pool));
+    let pool_threshold = reviewer_pool
+        .map(|pool| crate::routing::reviewer_pool_compact_threshold(config, &pool.routes));
     let role = |index: usize| -> Result<DebateRole> {
         let cfg = &config.reviewer[index];
         let client = match (&shared, reviewer_pool) {
